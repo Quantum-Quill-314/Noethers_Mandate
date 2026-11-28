@@ -1,0 +1,32 @@
+# --- Python & uv ---
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# --- The Noether Mandate: Heavy Artifacts (Git Iron Law) ---
+data/
+runs/
+evaluations/
+*.pt
+*.pth
+*.h5
+*.hdf5
+*.npz
+*.tmp
+
+# --- Internal Docs (Delete these 2 lines if you want teammates to sync them in a Private repo) ---
+SoT.md
+Execution-Plan.md
+DECISIONS.MD
+
+# --- OS & Editor Noise ---
+.DS_Store
+Thumbs.db
+.vscode/
