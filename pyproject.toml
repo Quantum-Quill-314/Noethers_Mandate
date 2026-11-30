@@ -6,7 +6,7 @@ readme = "README.md"
 authors = [
     { name = "Quantum-Quill-314", email = "dmd.dhawal@gmail.com" }
 ]
-requires-python = ">=3.14"
+requires-python = ">=3.12"
 dependencies = [
     "matplotlib>=3.11.2",
     "numpy>=2.5.5",
