@@ -1,0 +1,42 @@
+# ==============================================================================
+# The Noether Mandate — Universe #1: 4D Hénon-Heiles System
+# Status: CANDIDATE (Gate 3 — pending Gate 4 GLRK4 check & Gate 5 T_lambda lock)
+# ==============================================================================
+
+system: "henon_heiles"
+status: "candidate"                      # Flips to "frozen" at Gate 6 before full synthesis
+
+physics:
+  lam: 1.0                               # Standard 1964 cubic coupling (E_crit = 1/6)
+  e_crit: 0.16666666666666666            # Exact saddle-point escape energy 1 / (6 * lam^2)
+  boundary_eps: 1.0e-12                  # Rounding-safe buffer for central-triangle & energy gates
+  coord_names: ["x", "y", "px", "py"]    # Locked canonical ordering z = [q_1, q_2, p_1, p_2]
+
+integrator:
+  dt: 0.01                               # Candidate physical step (~125 steps per harmonic period 2*pi)
+  tol: 1.0e-12                           # Scaled l_inf equation-residual acceptance threshold
+  max_fp_iters: 30                       # Fixed-point iteration cap before damped Newton fallback
+  max_newton_iters: 20                   # Damped Newton iteration cap for stiff steps
+
+sampling:
+  data_seed: 69                          # Master seed for LHS, FTLE perturbations, and split shuffling
+  energy_min: 0.02                       # Lower energy floor (excludes trivial near-origin harmonic limit)
+  energy_max: 0.16291666666666665        # Upper energy cap (97.75% of E_crit: deep chaos, safe saddle buffer)
+  candidate_pool_size: 4000              # Admissible LHS pool size before Low/Mid/High FTLE stratification
+  ftle_horizon: 100.0                    # Physical time window for twin-trajectory FTLE estimation
+  ftle_eps: 1.0e-8                       # Initial Euclidean perturbation norm ||delta_z_0|| for FTLE twins
+  splits:
+    calib: 120                           # Pre-game calibration only (40 per FTLE stratum)
+    train: 900                           # Production training (300 per FTLE stratum)
+    val: 180                             # Production validation & checkpointing (60 per FTLE stratum)
+    test: 180                            # Strictly quarantined final evaluation (60 per FTLE stratum)
+
+horizon:
+  characteristic_lyapunov_time: null     # Locked at Gate 5: 1 / median(lambda_chaotic)
+  T_eval: null                           # Locked at Gate 5: fixed physical evaluation duration (5-10 T_lambda)
+  eval_steps: null                       # Locked at Gate 5: floor(T_eval / dt)
+
+calibration:
+  param_ceiling: null                    # Locked at Stage B: MLP elbow sweep winner on calib.h5
+  mlp: null                              # Locked at Stage B: {depth, width}
+  kan: null                              # Locked at Stage C: per-family {depth, width, G_max / N_max}
