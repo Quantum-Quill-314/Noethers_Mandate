@@ -4,7 +4,7 @@
 # ==============================================================================
 
 system: "henon_heiles"
-status: "candidate"                      # Flips to "frozen" at Gate 6 before full synthesis
+status: "frozen"                      # Flips to "frozen" at Gate 6 before full synthesis
 
 physics:
   lam: 1.0                               # Standard 1964 cubic coupling (E_crit = 1/6)
@@ -32,9 +32,9 @@ sampling:
     test: 180                            # Strictly quarantined final evaluation (60 per FTLE stratum)
 
 horizon:
-  characteristic_lyapunov_time: null     # Locked at Gate 5: 1 / median(lambda_chaotic)
-  T_eval: null                           # Locked at Gate 5: fixed physical evaluation duration (5-10 T_lambda)
-  eval_steps: null                       # Locked at Gate 5: floor(T_eval / dt)
+  characteristic_lyapunov_time: 24.3126  # Locked at Gate 5: 1 / median(lambda_chaotic)
+  T_eval: 243.13                         # Locked at Gate 5: fixed physical evaluation duration (5-10 T_lambda)
+  eval_steps: 24312                      # Locked at Gate 5: floor(T_eval / dt)
 
 calibration:
   param_ceiling: null                    # Locked at Stage B: MLP elbow sweep winner on calib.h5
