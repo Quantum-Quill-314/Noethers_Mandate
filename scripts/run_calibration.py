@@ -48,11 +48,35 @@ _STAGE_C_MAX_RES: dict[str, tuple[str, int]] = {
 }
 
 
+def _compute_analytical_dz(z_np: np.ndarray, system: str, attrs: dict[str, Any]) -> np.ndarray:
+    """Compute exact analytical derivatives dz/dt in float64 when not stored in calib.h5."""
+    if system == "henon_heiles":
+        lam = float(attrs.get("lambda", attrs.get("lam", 1.0)))
+        x, y, px, py = z_np[..., 0], z_np[..., 1], z_np[..., 2], z_np[..., 3]
+        dx = px
+        dy = py
+        dpx = -x - 2.0 * lam * x * y
+        dpy = -y - lam * (x * x - y * y)
+        return np.stack([dx, dy, dpx, dpy], axis=-1).astype(np.float64)
+    raise KeyError(
+        f"No pre-stored derivative dataset found and no analytical fallback registered for '{system}'."
+    )
+
+
 def _load_calib_h5(
     h5_path: Path,
     seed: int,
+    system: str = "henon_heiles",
     val_frac: float = 0.20,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
     """Load ``calib.h5`` and perform a trajectory-level 80/20 split.
 
     Returns ``(z_tr, dz_tr, z_va, dz_va, mean, scale, s_deriv)`` in ``torch.float64``.
@@ -63,15 +87,21 @@ def _load_calib_h5(
     with h5py.File(h5_path, "r") as fh:
         keys = list(fh.keys())
         z_key = next((k for k in ("z", "states", "trajectories", "q_p") if k in fh), None)
-        dz_key = next((k for k in ("dz", "derivatives", "dz_dt", "dq_dp") if k in fh), None)
-        if z_key is None or dz_key is None:
-            raise KeyError(
-                f"Could not find state/derivative datasets in {h5_path}. Available keys: {keys}"
-            )
-        z_np = np.asarray(fh[z_key][:], dtype=np.float64)
-        dz_np = np.asarray(fh[dz_key][:], dtype=np.float64)
+        if z_key is None:
+            raise KeyError(f"Could not find state dataset in {h5_path}. Available keys: {keys}")
 
-    # Expected shape: (N_traj, T, D)
+        z_np = np.asarray(fh[z_key][:], dtype=np.float64)
+        dz_key = next((k for k in ("dz", "derivatives", "dz_dt", "dq_dp") if k in fh), None)
+        if dz_key is not None:
+            dz_np = np.asarray(fh[dz_key][:], dtype=np.float64)
+        else:
+            dz_np = _compute_analytical_dz(z_np, system=system, attrs=dict(fh.attrs))
+
+        if "completed_mask" in fh:
+            mask = np.asarray(fh["completed_mask"][:], dtype=bool)
+            z_np = z_np[mask]
+            dz_np = dz_np[mask]
+
     if z_np.ndim != 3 or dz_np.shape != z_np.shape:
         raise ValueError(
             f"Expected (N_traj, T, D) arrays in {h5_path}, got z={z_np.shape}, dz={dz_np.shape}."
@@ -223,8 +253,16 @@ def run_stage_a(in_dim: int, dt: float, seed: int) -> None:
                 torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None
             )
             assert finite_grads, f"Non-finite gradient in {arch}_{mode}"
-            iters = stats.get("iterations", stats.get("iters", 0)) if isinstance(stats, dict) else getattr(stats, "iterations", 0)
-            max_res = stats.get("max_residual", stats.get("residual", 0.0)) if isinstance(stats, dict) else getattr(stats, "max_residual", 0.0)
+            iters = (
+                stats.get("iterations", stats.get("iters", 0))
+                if isinstance(stats, dict)
+                else getattr(stats, "iterations", 0)
+            )
+            max_res = (
+                stats.get("max_residual", stats.get("residual", 0.0))
+                if isinstance(stats, dict)
+                else getattr(stats, "max_residual", 0.0)
+            )
             print(
                 f"  [PASS] {arch:12s} | {mode:13s} | params={model.engine.count_allocated_params():5d} "
                 f"| iters={iters} | max_res={max_res:.2e}"
@@ -235,7 +273,7 @@ def run_stage_a(in_dim: int, dt: float, seed: int) -> None:
 def run_stage_b(args: argparse.Namespace) -> None:
     """Stage B: MLP Capacity-Ceiling Elbow Sweep on calib.h5."""
     z_tr, dz_tr, z_va, dz_va, mean, scale, s_deriv = _load_calib_h5(
-        Path(args.calib_h5), seed=args.seed
+        Path(args.calib_h5), seed=args.seed, system=args.system
     )
     in_dim = z_tr.shape[1]
 
@@ -285,7 +323,7 @@ def run_stage_c(args: argparse.Namespace) -> None:
         raise ValueError("Stage C requires --param-ceiling (the frozen Stage B MLP parameter count).")
 
     z_tr, dz_tr, z_va, dz_va, mean, scale, s_deriv = _load_calib_h5(
-        Path(args.calib_h5), seed=args.seed
+        Path(args.calib_h5), seed=args.seed, system=args.system
     )
     in_dim = z_tr.shape[1]
 
@@ -359,7 +397,11 @@ def main() -> None:
     parser.add_argument("--dt", type=float, default=0.02, help="Used by Stage A smoke test.")
     parser.add_argument("--seed", type=int, default=69, help="Locked calib_seed.")
     parser.add_argument("--epochs", type=int, default=50)
-    parser.add_argument("--subset", default=None, help="Stage B: '4x256,3x256' | Stage C: 'wav_kan:2,wav_kan:3'")
+    parser.add_argument(
+        "--subset",
+        default=None,
+        help="Stage B: '4x256,3x256' | Stage C: 'wav_kan:2,wav_kan:3'",
+    )
     parser.add_argument("--param-ceiling", type=int, default=None, help="Required for Stage C.")
     parser.add_argument("--out-csv", default="calib_results.csv")
     args = parser.parse_args()
