@@ -16,6 +16,9 @@ Implements Sections 6, 8, and 11 of ``SoT.md``:
   MSE degrades by >10% relative to ``phase3_best.pt``.
 - Divergence Guard: Skips individual diverged/NaN batches; aborts run and logs
   ``"diverged_training"`` to ``status.json`` if >10% of batches in an epoch fail.
+- Live Supervisor Telemetry: Optional ``verbose=True`` terminal output printing
+  one scannable line per epoch with ``div=count/total (pct%)`` and explicit
+  phase, expansion, pruning, and RED-abort banners.
 """
 
 from __future__ import annotations
@@ -119,6 +122,11 @@ def _peak_vram_gb(device: torch.device) -> float | None:
     return None
 
 
+def _format_div(diverged: int, total: int) -> str:
+    pct = (100.0 * diverged / float(total)) if total > 0 else 0.0
+    return f"{diverged}/{total} ({pct:.1f}%)"
+
+
 def _compute_normalized_energy_error(
     z_pred: torch.Tensor,
     z0: torch.Tensor,
@@ -167,6 +175,9 @@ class FourPhaseTrainer:
         Optional 1D ``bool`` mask ``(D,)`` flagging periodic angular coordinates.
     device : torch.device | str, default="cpu"
         Target execution device.
+    verbose : bool, default=True
+        If ``True``, prints one scannable telemetry line per epoch plus phase,
+        expansion, pruning, and RED-abort banners to stdout.
     """
 
     def __init__(
@@ -181,6 +192,7 @@ class FourPhaseTrainer:
         energy_scale: float | None = None,
         periodic_mask: torch.Tensor | None = None,
         device: torch.device | str = "cpu",
+        verbose: bool = True,
     ) -> None:
         self.device = torch.device(device)
         self.model = model.to(device=self.device, dtype=torch.float64)
@@ -196,6 +208,11 @@ class FourPhaseTrainer:
             if periodic_mask is not None
             else None
         )
+        self.verbose = bool(verbose)
+
+    def _log(self, msg: str) -> None:
+        if self.verbose:
+            print(msg, flush=True)
 
     def _make_optimizer(self, lr: float) -> torch.optim.AdamW:
         return torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=0.0)
@@ -212,16 +229,19 @@ class FourPhaseTrainer:
         if total_batches == 0:
             return False
         if (diverged_batches / float(total_batches)) > self.cfg.max_diverged_batch_frac:
+            div_str = _format_div(diverged_batches, total_batches)
+            cause = (
+                f"Aborted: {div_str} batches diverged "
+                f"(>{self.cfg.max_diverged_batch_frac * 100:.1f}%)."
+            )
+            self._log(f"[RED ABORT] [P{phase} E{epoch:02d}] {cause}")
             if restore_ckpt is not None and (self.ckpt.ckpt_dir / restore_ckpt).exists():
                 self.ckpt.load_best_checkpoint(restore_ckpt, self.model, map_location=self.device)
             self.ckpt.update_status(
                 status="diverged_training",
                 phase=phase,
                 epoch=epoch,
-                termination_cause=(
-                    f"Aborted: {diverged_batches}/{total_batches} batches diverged "
-                    f"(>{self.cfg.max_diverged_batch_frac * 100:.1f}%)."
-                ),
+                termination_cause=cause,
             )
             return True
         return False
@@ -312,7 +332,6 @@ class FourPhaseTrainer:
         for z, dz_true in val_loader:
             z = z.to(device=self.device, dtype=torch.float64)
             dz_true = dz_true.to(device=self.device, dtype=torch.float64)
-            # HNNs require input grad even during eval; weight grads are never used
             out = derivative_loss(self.model, z, dz_true, self.s_deriv)
             mse_sum += float(out.data_loss.detach().item())
             n_batches += 1
@@ -478,9 +497,12 @@ class FourPhaseTrainer:
         """Execute Phases 1 -> 2 -> 3 -> 4 sequentially with full SoT telemetry."""
         self.ckpt.update_status("running", phase=1, epoch=0)
         summary: dict[str, Any] = {"status": "completed", "phase4_surviving_rounds": 0}
+        run_tag = f"{self.ckpt.system}/{self.ckpt.arch}_{self.ckpt.mode}/seed_{self.ckpt.seed}"
+        self._log(f"=== Starting Run: {run_tag} (device={self.device}) ===")
 
         # -------------------- PHASE 1: Gradient Anchor --------------------
         p1 = self.cfg.phase1
+        self._log(f"=== Phase 1: Gradient Anchor (max_epochs={p1.max_epochs}, lr={p1.lr:.1e}) ===")
         opt = self._make_optimizer(p1.lr)
         best_val = math.inf
         stall = 0
@@ -506,6 +528,7 @@ class FourPhaseTrainer:
             else:
                 stall += 1
 
+            wall_s = time.perf_counter() - t_ep
             self.ckpt.save_resume_checkpoint(self.model, opt, None, phase=1, epoch=epoch)
             self.ckpt.append_train_log(
                 {
@@ -521,13 +544,23 @@ class FourPhaseTrainer:
                     "val_energy_err": "NA",
                     "fwd_ms_per_step": tr["fwd_ms_per_step"],
                     "bwd_ms_per_step": tr["bwd_ms_per_step"],
-                    "epoch_wall_s": time.perf_counter() - t_ep,
+                    "epoch_wall_s": wall_s,
                     "diverged_batches": tr["diverged_batches"],
                     "peak_vram_gb": _peak_vram_gb(self.device),
                 }
             )
             self.ckpt.update_status("running", phase=1, epoch=epoch)
+
+            div_str = _format_div(int(tr["diverged_batches"]), int(tr["total_batches"]))
+            best_tag = " *BEST*" if is_best else ""
+            self._log(
+                f"[P1 E{epoch:02d}] lr={p1.lr:.1e} | tr_mse={tr['loss_mse_pure']:.3e} | "
+                f"val_mse={val_mse:.3e} | div={div_str} | "
+                f"fwd={tr['fwd_ms_per_step']:.1f}ms bwd={tr['bwd_ms_per_step']:.1f}ms | "
+                f"{wall_s:.2f}s{best_tag}"
+            )
             if stall >= p1.patience:
+                self._log(f"[P1 STOP] Early stopping triggered after {stall} stalled epochs.")
                 break
 
         self.ckpt.load_best_checkpoint("phase1_best.pt", self.model, map_location=self.device)
@@ -536,13 +569,16 @@ class FourPhaseTrainer:
         # -------------------- PHASE 2: Basis Resolution & Parity --------------------
         p2 = self.cfg.phase2
         engine = self.model.engine
+        self._log(
+            f"=== Phase 2: Basis Resolution & Parity (max_epochs={p2.max_epochs}, "
+            f"can_expand={engine.can_expand}, schedule={list(p2.resolution_schedule)}) ==="
+        )
         opt = self._make_optimizer(p2.lr)
         best_p2_val = best_val
         self.ckpt.save_best_checkpoint(
             "phase2_best.pt", self.model, phase=2, epoch=0, metrics={"val_mse": best_p2_val}
         )
 
-        # Build remaining candidate resolutions strictly greater than current resolution
         res_queue: list[int] = []
         if engine.can_expand and p2.resolution_schedule:
             cur_res = engine.basis_resolution or 0
@@ -580,6 +616,8 @@ class FourPhaseTrainer:
             else:
                 val_stall += 1
 
+            wall_s = time.perf_counter() - t_ep
+            active_params = engine.count_active_params()
             self.ckpt.save_resume_checkpoint(
                 self.model,
                 opt,
@@ -602,45 +640,67 @@ class FourPhaseTrainer:
                     "val_energy_err": "NA",
                     "fwd_ms_per_step": tr["fwd_ms_per_step"],
                     "bwd_ms_per_step": tr["bwd_ms_per_step"],
-                    "epoch_wall_s": time.perf_counter() - t_ep,
+                    "epoch_wall_s": wall_s,
                     "diverged_batches": tr["diverged_batches"],
                     "peak_vram_gb": _peak_vram_gb(self.device),
                     "basis_res": engine.basis_resolution,
                     "epochs_at_res": epochs_at_res,
                     "val_stall_count": val_stall,
-                    "active_params": engine.count_active_params(),
+                    "active_params": active_params,
                 }
             )
             self.ckpt.update_status("running", phase=2, epoch=epoch)
+
+            div_str = _format_div(int(tr["diverged_batches"]), int(tr["total_batches"]))
+            best_tag = " *BEST*" if is_best else ""
+            res_str = str(engine.basis_resolution) if engine.basis_resolution is not None else "NA"
+            self._log(
+                f"[P2 E{epoch:02d}] lr={p2.lr:.1e} | tr_mse={tr['loss_mse_pure']:.3e} | "
+                f"val_mse={val_mse:.3e} | res={res_str} (ep {epochs_at_res}/{p2.max_epochs_per_res}, "
+                f"stall={val_stall}) | active={active_params:,} | div={div_str} | "
+                f"{wall_s:.2f}s{best_tag}"
+            )
 
             if engine.can_expand:
                 step_finished = (val_stall > p2.stall_patience) or (
                     epochs_at_res >= p2.max_epochs_per_res
                 )
                 if step_finished:
-                    # Check <1% improvement rule against pre-jump baseline
                     if jumped_once and pre_jump_val is not None:
                         rel_gain = (pre_jump_val - best_at_curr_res) / max(pre_jump_val, 1e-12)
                         if rel_gain < p2.min_jump_improvement:
+                            self._log(
+                                f"[P2 STOP] Gain {rel_gain * 100:.2f}% < "
+                                f"{p2.min_jump_improvement * 100:.1f}%; reloading best pre-jump weights."
+                            )
                             break
 
                     if not res_queue:
                         break
 
+                    old_res = engine.basis_resolution
                     next_res = res_queue.pop(0)
                     pre_jump_val = best_p2_val
                     engine.expand_basis(next_res)
-                    if engine.count_allocated_params() > p2.param_ceiling:
-                        # Ceiling breached; reload best pre-ceiling checkpoint and halt Phase 2
+                    new_alloc = engine.count_allocated_params()
+                    if new_alloc > p2.param_ceiling:
+                        self._log(
+                            f"[P2 STOP] Resolution {next_res} ({new_alloc:,} params) exceeds "
+                            f"ceiling ({p2.param_ceiling:,}); reloading best checkpoint."
+                        )
                         break
+                    self._log(
+                        f"[P2 EXPAND] Basis resolution {old_res} -> {next_res} "
+                        f"(alloc_params={new_alloc:,}); rebuilding AdamW."
+                    )
                     opt = self._make_optimizer(p2.lr)
                     epochs_at_res = 0
                     val_stall = 0
                     best_at_curr_res = math.inf
                     jumped_once = True
             else:
-                # MLP compute parity: early stop after mlp_patience val stalls
                 if val_stall >= p2.mlp_patience:
+                    self._log(f"[P2 STOP] MLP parity early stopping after {val_stall} stalled epochs.")
                     break
 
         self.ckpt.load_best_checkpoint("phase2_best.pt", self.model, map_location=self.device)
@@ -648,6 +708,11 @@ class FourPhaseTrainer:
 
         # -------------------- PHASE 3: Rollout Regime --------------------
         p3 = self.cfg.phase3
+        self._log(
+            f"=== Phase 3: Rollout Regime (epochs={p3.total_epochs}, "
+            f"H={p3.stage1_horizon}->{p3.stage2_horizon}, val_H={p3.val_horizon}, "
+            f"troughs={list(p3.trough_epochs)}) ==="
+        )
         opt = self._make_optimizer(p3.lr)
         sched = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
             opt, T_0=p3.t_0, T_mult=p3.t_mult
@@ -669,7 +734,6 @@ class FourPhaseTrainer:
             ):
                 return {"status": "diverged_training", "phase": 3, "epoch": epoch}
 
-            # Fixed t+15 validation throughout all 70 epochs (evaluated BEFORE LR restart)
             val_metrics = self._eval_rollout(rollout_val_loader, p3.val_horizon)
             val_mse = float(val_metrics["val_mse_pure"])
             val_e = float(val_metrics["val_energy_err"])
@@ -688,6 +752,7 @@ class FourPhaseTrainer:
                 )
 
             sched.step()
+            wall_s = time.perf_counter() - t_ep
             self.ckpt.save_resume_checkpoint(self.model, opt, sched, phase=3, epoch=epoch)
             self.ckpt.append_train_log(
                 {
@@ -703,7 +768,7 @@ class FourPhaseTrainer:
                     "val_energy_err": val_e,
                     "fwd_ms_per_step": tr["fwd_ms_per_step"],
                     "bwd_ms_per_step": tr["bwd_ms_per_step"],
-                    "epoch_wall_s": time.perf_counter() - t_ep,
+                    "epoch_wall_s": wall_s,
                     "diverged_batches": tr["diverged_batches"],
                     "peak_vram_gb": _peak_vram_gb(self.device),
                     "train_rollout_horizon": train_h,
@@ -717,18 +782,36 @@ class FourPhaseTrainer:
             )
             self.ckpt.update_status("running", phase=3, epoch=epoch)
 
+            div_str = _format_div(int(tr["diverged_batches"]), int(tr["total_batches"]))
+            best_tag = " *BEST*" if is_best else ""
+            self._log(
+                f"[P3 E{epoch:02d}] H={train_h}->{p3.val_horizon} | lr={curr_lr:.1e} | "
+                f"tr_mse={tr['loss_mse_pure']:.3e} | val_mse={val_mse:.3e} | "
+                f"val_E={val_e:.3e} | iters={val_metrics['solver_iters_mean']:.1f} "
+                f"(max {val_metrics['solver_iters_max']}, fb={val_metrics['stiff_fallbacks']}) | "
+                f"div={div_str} | {wall_s:.2f}s{best_tag}"
+            )
+
         self.ckpt.load_best_checkpoint("phase3_best.pt", self.model, map_location=self.device)
         summary["phase3_best_val_mse"] = best_p3_val
         summary["phase3_best_val_energy_err"] = best_p3_energy
 
         # -------------------- PHASE 4: Iterative Pruning & Recovery --------------------
         p4 = self.cfg.phase4
+        self._log(
+            f"=== Phase 4: Iterative Pruning & Recovery (max_rounds={p4.max_rounds}, "
+            f"epochs/round={p4.epochs_per_round}, frac={p4.prune_fraction * 100:.0f}%) ==="
+        )
         z_val_prune_dev = z_val_prune.to(device=self.device, dtype=torch.float64)
         surviving_rounds = 0
 
         for r in range(1, p4.max_rounds + 1):
             prune_stats = self.model.engine.apply_pruning_step(
                 p4.prune_fraction, x_val=z_val_prune_dev
+            )
+            self._log(
+                f"[P4 PRUNE] Round {r}/{p4.max_rounds}: active={prune_stats['active_params']:,}/"
+                f"{prune_stats['alloc_params']:,} ({prune_stats['pct_pruned']:.1f}% pruned)"
             )
             opt = self._make_optimizer(p4.lr)
             best_r_mse = math.inf
@@ -737,7 +820,6 @@ class FourPhaseTrainer:
 
             for epoch in range(1, p4.epochs_per_round + 1):
                 t_ep = time.perf_counter()
-                # Strictly unpenalized fine-tuning (L1 = 0.0, Entropy = 0.0)
                 tr = self._run_rollout_epoch(
                     rollout_train_loader,
                     opt,
@@ -768,6 +850,7 @@ class FourPhaseTrainer:
 
                 mse_ratio = val_mse / max(best_p3_val, p4.ratio_floor)
                 energy_ratio = val_e / max(best_p3_energy, p4.ratio_floor)
+                wall_s = time.perf_counter() - t_ep
 
                 self.ckpt.save_resume_checkpoint(
                     self.model, opt, None, phase=4, epoch=epoch, extra_state={"prune_round": r}
@@ -786,7 +869,7 @@ class FourPhaseTrainer:
                         "val_energy_err": val_e,
                         "fwd_ms_per_step": tr["fwd_ms_per_step"],
                         "bwd_ms_per_step": tr["bwd_ms_per_step"],
-                        "epoch_wall_s": time.perf_counter() - t_ep,
+                        "epoch_wall_s": wall_s,
                         "diverged_batches": tr["diverged_batches"],
                         "peak_vram_gb": _peak_vram_gb(self.device),
                         "prune_round": r,
@@ -799,7 +882,14 @@ class FourPhaseTrainer:
                 )
                 self.ckpt.update_status("running", phase=4, epoch=epoch)
 
-            # Joint Stopping Rule (SoT Section 6): halt if EITHER metric degrades >10%
+                div_str = _format_div(int(tr["diverged_batches"]), int(tr["total_batches"]))
+                best_tag = " *BEST*" if is_best else ""
+                self._log(
+                    f"[P4 R{r} E{epoch:02d}] lr={p4.lr:.1e} | tr_mse={tr['loss_mse_pure']:.3e} | "
+                    f"val_mse={val_mse:.3e} (x{mse_ratio:.2f}) | val_E={val_e:.3e} "
+                    f"(x{energy_ratio:.2f}) | div={div_str} | {wall_s:.2f}s{best_tag}"
+                )
+
             final_mse_ratio = best_r_mse / max(best_p3_val, p4.ratio_floor)
             final_energy_ratio = best_r_energy / max(best_p3_energy, p4.ratio_floor)
 
@@ -807,7 +897,11 @@ class FourPhaseTrainer:
                 final_mse_ratio > p4.max_degradation_ratio
                 or final_energy_ratio > p4.max_degradation_ratio
             ):
-                # Remove failed round checkpoint and stop pruning
+                self._log(
+                    f"[P4 STOP] Round {r} degraded beyond {p4.max_degradation_ratio:.2f}x "
+                    f"(mse_ratio={final_mse_ratio:.2f}, energy_ratio={final_energy_ratio:.2f}); "
+                    f"discarding {ckpt_name}."
+                )
                 failed_path = self.ckpt.ckpt_dir / ckpt_name
                 if failed_path.exists():
                     failed_path.unlink()
@@ -818,4 +912,7 @@ class FourPhaseTrainer:
 
         summary["phase4_surviving_rounds"] = surviving_rounds
         self.ckpt.update_status("completed", phase=4, epoch=surviving_rounds)
+        self._log(
+            f"=== Completed Run: {run_tag} (phase4_surviving_rounds={surviving_rounds}) ==="
+        )
         return summary
