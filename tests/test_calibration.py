@@ -176,3 +176,26 @@ def test_load_calib_h5_stride_and_guard(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError):
         calib_mod._load_calib_h5(h5_path, seed=69, stride=0)
+
+def test_load_calib_h5_stratified_split(tmp_path: Path) -> None:
+    """When stratum_ids is present, _load_calib_h5 must split each stratum exactly 80/20."""
+    h5_path = tmp_path / "calib_strat.h5"
+    # 30 trajectories: 10 per stratum (0, 1, 2), tagged via z[..., 0] = stratum_id
+    steps, dim = 4, 4
+    stratum_ids = np.repeat(np.array([0, 1, 2], dtype=np.int64), 10)
+    z = np.zeros((30, steps, dim), dtype=np.float64)
+    z[:, :, 0] = stratum_ids[:, None]
+    dz = np.ones_like(z)
+
+    with h5py.File(h5_path, "w") as fh:
+        fh.create_dataset("z", data=z)
+        fh.create_dataset("dz", data=dz)
+        fh.create_dataset("stratum_ids", data=stratum_ids)
+
+    z_tr, _, z_va, _, _, _, _ = calib_mod._load_calib_h5(h5_path, seed=69, val_frac=0.20)
+
+    # Exact 8 train (32 states) and 2 val (8 states) per stratum
+    tr_counts = dict(zip(*np.unique(z_tr[:, 0].numpy().astype(int), return_counts=True)))
+    va_counts = dict(zip(*np.unique(z_va[:, 0].numpy().astype(int), return_counts=True)))
+    assert tr_counts == {0: 8 * steps, 1: 8 * steps, 2: 8 * steps}
+    assert va_counts == {0: 2 * steps, 1: 2 * steps, 2: 2 * steps}

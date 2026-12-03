@@ -32,11 +32,25 @@ sampling:
     test: 180                            # Strictly quarantined final evaluation (60 per FTLE stratum)
 
 horizon:
-  characteristic_lyapunov_time: 24.3126  # Locked at Gate 5: 1 / median(lambda_chaotic)
-  T_eval: 243.13                         # Locked at Gate 5: fixed physical evaluation duration (5-10 T_lambda)
-  eval_steps: 24312                      # Locked at Gate 5: floor(T_eval / dt)
+  characteristic_lyapunov_time: 24.3126  
+  T_eval: 243.13                         
+  eval_steps: 24312                      
 
 calibration:
-  param_ceiling: null                    # Locked at Stage B: MLP elbow sweep winner on calib.h5
-  mlp: null                              # Locked at Stage B: {depth, width}
-  kan: null                              # Locked at Stage C: per-family {depth, width, G_max / N_max}
+  param_ceiling: 12865
+  mlp:
+    num_hidden_layers: 4
+    hidden_dim: 64
+  kan:
+    bspline_kan:
+      hidden_dims: [20, 20, 20]
+      grid_size: 10
+    cheb_kan:
+      hidden_dims: [25, 25, 25]
+      degree: 8
+    fourier_kan:
+      hidden_dims: [18, 18, 18]
+      harmonics: 8
+    wav_kan:
+      hidden_dims: [15, 15, 15]
+      num_wavlets: 8

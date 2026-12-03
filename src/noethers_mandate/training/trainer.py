@@ -454,10 +454,40 @@ class FourPhaseTrainer:
                 )
                 z_curr = z_curr.detach()
                 preds.append(z_curr)
-                iters_sum += float(getattr(stats, "iterations", 0))
-                iters_max = max(iters_max, int(getattr(stats, "iterations", 0)))
-                max_res = max(max_res, float(getattr(stats, "max_residual", 0.0)))
-                if bool(getattr(stats, "used_newton_fallback", False)):
+                if isinstance(stats, dict):
+                    raw_iters = stats.get("iters", stats.get("iterations", 0))
+                    raw_res = stats.get("max_res", stats.get("max_residual", 0.0))
+                    raw_newton = stats.get("newton_used", stats.get("used_newton_fallback", False))
+                else:
+                    raw_iters = getattr(stats, "iters", getattr(stats, "iterations", 0))
+                    raw_res = getattr(stats, "max_res", getattr(stats, "max_residual", 0.0))
+                    raw_newton = getattr(stats, "newton_used", getattr(stats, "used_newton_fallback", False))
+
+                step_iters_mean = (
+                    float(raw_iters.float().mean().item())
+                    if isinstance(raw_iters, torch.Tensor)
+                    else float(raw_iters)
+                )
+                step_iters_max = (
+                    int(raw_iters.max().item())
+                    if isinstance(raw_iters, torch.Tensor)
+                    else int(raw_iters)
+                )
+                step_res = (
+                    float(raw_res.max().item())
+                    if isinstance(raw_res, torch.Tensor)
+                    else float(raw_res)
+                )
+                step_newton = (
+                    bool(raw_newton.any().item())
+                    if isinstance(raw_newton, torch.Tensor)
+                    else bool(raw_newton)
+                )
+
+                iters_sum += step_iters_mean
+                iters_max = max(iters_max, step_iters_max)
+                max_res = max(max_res, step_res)
+                if step_newton:
                     stiff_fallbacks += 1
                 n_steps += 1
 

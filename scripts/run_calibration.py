@@ -80,6 +80,8 @@ def _load_calib_h5(
 ]:
     """Load ``calib.h5`` and perform a trajectory-level 80/20 split.
 
+    Stratifies explicitly on ``stratum_ids`` when present in the HDF5 file;
+    falls back to a flat random permutation otherwise.
     Returns ``(z_tr, dz_tr, z_va, dz_va, mean, scale, s_deriv)`` in ``torch.float64``.
     """
     if stride < 1:
@@ -100,10 +102,14 @@ def _load_calib_h5(
         else:
             dz_np = _compute_analytical_dz(z_np, system=system, attrs=dict(fh.attrs))
 
+        stratum_ids = np.asarray(fh["stratum_ids"][:]) if "stratum_ids" in fh else None
+
         if "completed_mask" in fh:
             mask = np.asarray(fh["completed_mask"][:], dtype=bool)
             z_np = z_np[mask]
             dz_np = dz_np[mask]
+            if stratum_ids is not None:
+                stratum_ids = stratum_ids[mask]
 
     if z_np.ndim != 3 or dz_np.shape != z_np.shape:
         raise ValueError(
@@ -116,9 +122,22 @@ def _load_calib_h5(
 
     n_traj, _, dim = z_np.shape
     rng = np.random.default_rng(seed)
-    perm = rng.permutation(n_traj)
-    n_val = max(1, int(round(val_frac * n_traj)))
-    val_idx, tr_idx = perm[:n_val], perm[n_val:]
+
+    if stratum_ids is not None:
+        tr_parts: list[np.ndarray] = []
+        val_parts: list[np.ndarray] = []
+        for s_id in np.unique(stratum_ids):
+            s_idx = np.flatnonzero(stratum_ids == s_id)
+            perm_s = rng.permutation(s_idx)
+            n_val_s = max(1, int(round(val_frac * len(s_idx))))
+            val_parts.append(perm_s[:n_val_s])
+            tr_parts.append(perm_s[n_val_s:])
+        val_idx = np.concatenate(val_parts)
+        tr_idx = np.concatenate(tr_parts)
+    else:
+        perm = rng.permutation(n_traj)
+        n_val = max(1, int(round(val_frac * n_traj)))
+        val_idx, tr_idx = perm[:n_val], perm[n_val:]
 
     z_tr = torch.from_numpy(z_np[tr_idx].reshape(-1, dim))
     dz_tr = torch.from_numpy(dz_np[tr_idx].reshape(-1, dim))
