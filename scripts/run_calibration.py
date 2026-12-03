@@ -68,6 +68,7 @@ def _load_calib_h5(
     seed: int,
     system: str = "henon_heiles",
     val_frac: float = 0.20,
+    stride: int = 1,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -81,6 +82,8 @@ def _load_calib_h5(
 
     Returns ``(z_tr, dz_tr, z_va, dz_va, mean, scale, s_deriv)`` in ``torch.float64``.
     """
+    if stride < 1:
+        raise ValueError(f"stride must be >= 1, got {stride}.")
     if not h5_path.is_file():
         raise FileNotFoundError(f"Calibration HDF5 not found: {h5_path}")
 
@@ -106,6 +109,10 @@ def _load_calib_h5(
         raise ValueError(
             f"Expected (N_traj, T, D) arrays in {h5_path}, got z={z_np.shape}, dz={dz_np.shape}."
         )
+
+    if stride > 1:
+        z_np = z_np[:, ::stride, :]
+        dz_np = dz_np[:, ::stride, :]
 
     n_traj, _, dim = z_np.shape
     rng = np.random.default_rng(seed)
@@ -172,14 +179,20 @@ def _train_phase1_calib(
             )
             if not torch.isfinite(out.total):
                 if verbose:
-                    print(f"    {prefix}ep {epoch:02d}/{max_epochs} | DIVERGED (non-finite loss)", flush=True)
+                    print(
+                        f"    {prefix}ep {epoch:02d}/{max_epochs} | DIVERGED (non-finite loss)",
+                        flush=True,
+                    )
                 return best_val, best_ep, time.perf_counter() - t0, "diverged"
             out.total.backward()
             if not all(
                 torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None
             ):
                 if verbose:
-                    print(f"    {prefix}ep {epoch:02d}/{max_epochs} | DIVERGED (non-finite grad)", flush=True)
+                    print(
+                        f"    {prefix}ep {epoch:02d}/{max_epochs} | DIVERGED (non-finite grad)",
+                        flush=True,
+                    )
                 return best_val, best_ep, time.perf_counter() - t0, "diverged"
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -307,8 +320,11 @@ def run_stage_a(in_dim: int, dt: float, seed: int) -> None:
 def run_stage_b(args: argparse.Namespace) -> None:
     """Stage B: MLP Capacity-Ceiling Elbow Sweep on calib.h5."""
     verbose = not getattr(args, "quiet", False)
+    stride = int(getattr(args, "stride", 1))
+    batch_size = int(getattr(args, "batch_size", 256))
+
     z_tr, dz_tr, z_va, dz_va, mean, scale, s_deriv = _load_calib_h5(
-        Path(args.calib_h5), seed=args.seed, system=args.system
+        Path(args.calib_h5), seed=args.seed, system=args.system, stride=stride
     )
     in_dim = z_tr.shape[1]
 
@@ -322,6 +338,7 @@ def run_stage_b(args: argparse.Namespace) -> None:
 
     print(
         f"=== Stage B: MLP Elbow Sweep ({args.system}, {len(grid)} configs, "
+        f"stride={stride}, batch_size={batch_size}, "
         f"train_states={len(z_tr):,}, val_states={len(z_va):,}, seed={args.seed}) ===",
         flush=True,
     )
@@ -350,6 +367,7 @@ def run_stage_b(args: argparse.Namespace) -> None:
             s_deriv,
             seed=args.seed,
             max_epochs=args.epochs,
+            batch_size=batch_size,
             tag=tag,
             verbose=verbose,
         )
@@ -377,8 +395,11 @@ def run_stage_c(args: argparse.Namespace) -> None:
         raise ValueError("Stage C requires --param-ceiling (the frozen Stage B MLP parameter count).")
 
     verbose = not getattr(args, "quiet", False)
+    stride = int(getattr(args, "stride", 1))
+    batch_size = int(getattr(args, "batch_size", 256))
+
     z_tr, dz_tr, z_va, dz_va, mean, scale, s_deriv = _load_calib_h5(
-        Path(args.calib_h5), seed=args.seed, system=args.system
+        Path(args.calib_h5), seed=args.seed, system=args.system, stride=stride
     )
     in_dim = z_tr.shape[1]
 
@@ -404,7 +425,8 @@ def run_stage_c(args: argparse.Namespace) -> None:
 
     print(
         f"=== Stage C: KAN Depth Pilots ({args.system}, ceiling={args.param_ceiling:,}, "
-        f"{len(jobs)} jobs, train_states={len(z_tr):,}, val_states={len(z_va):,}, seed={args.seed}) ===",
+        f"{len(jobs)} jobs, stride={stride}, batch_size={batch_size}, "
+        f"train_states={len(z_tr):,}, val_states={len(z_va):,}, seed={args.seed}) ===",
         flush=True,
     )
     for idx, (arch, depth) in enumerate(jobs, start=1):
@@ -436,6 +458,7 @@ def run_stage_c(args: argparse.Namespace) -> None:
             s_deriv,
             seed=args.seed,
             max_epochs=args.epochs,
+            batch_size=batch_size,
             tag=tag,
             verbose=verbose,
         )
@@ -466,9 +489,11 @@ def main() -> None:
     parser.add_argument("--system", default="henon_heiles")
     parser.add_argument("--calib-h5", default="data/henon_heiles/calib.h5")
     parser.add_argument("--in-dim", type=int, default=4, help="Used by Stage A smoke test.")
-    parser.add_argument("--dt", type=float, default=0.02, help="Used by Stage A smoke test.")
+    parser.add_argument("--dt", type=float, default=0.01, help="Used by Stage A smoke test.")
     parser.add_argument("--seed", type=int, default=69, help="Locked calib_seed.")
     parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--stride", type=int, default=1, help="Temporal stride along trajectories.")
+    parser.add_argument("--batch-size", type=int, default=256, help="Mini-batch size for Phase 1.")
     parser.add_argument(
         "--subset",
         default=None,

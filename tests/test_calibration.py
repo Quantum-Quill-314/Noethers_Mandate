@@ -162,3 +162,17 @@ def test_stage_c_subset_end_to_end_and_ceiling_guard(tmp_path: Path) -> None:
         assert r["status"] == "ok"
         assert int(r["params"]) <= 1_500
         assert np.isfinite(float(r["best_val_mse"]))
+
+def test_load_calib_h5_stride_and_guard(tmp_path: Path) -> None:
+    """Verify temporal striding reduces state count cleanly and rejects stride < 1."""
+    h5_path = _write_synthetic_calib_h5(tmp_path / "calib.h5", n_traj=20, steps=10, dim=4)
+    z_tr, dz_tr, z_va, dz_va, _, _, _ = calib_mod._load_calib_h5(
+        h5_path, seed=69, val_frac=0.20, stride=5
+    )
+
+    # 10 steps with stride=5 -> 2 steps/traj -> 16*2=32 train states, 4*2=8 val states
+    assert z_tr.shape == (32, 4) and dz_tr.shape == (32, 4)
+    assert z_va.shape == (8, 4) and dz_va.shape == (8, 4)
+
+    with pytest.raises(ValueError):
+        calib_mod._load_calib_h5(h5_path, seed=69, stride=0)
