@@ -138,6 +138,8 @@ def _train_phase1_calib(
     lr: float = 1e-3,
     l1_weight: float = 1e-4,
     entropy_weight: float = 1e-4,
+    tag: str = "",
+    verbose: bool = True,
 ) -> tuple[float, int, float, str]:
     """Run Phase 1 (Gradient Anchor) on calib split; return (best_val_mse, best_ep, wall_s, status)."""
     worker_fn, gen = make_dataloader_seeding(seed)
@@ -155,23 +157,36 @@ def _train_phase1_calib(
     best_ep = 0
     stall = 0
     t0 = time.perf_counter()
+    prefix = f"[{tag}] " if tag else ""
 
     for epoch in range(1, max_epochs + 1):
+        t_ep = time.perf_counter()
         model.train()
+        tr_mse_sum = 0.0
+        n_tr = 0
+
         for zb, dzb in tr_loader:
             opt.zero_grad(set_to_none=True)
             out = derivative_loss(
                 model, zb, dzb, s_deriv, l1_weight=l1_weight, entropy_weight=entropy_weight
             )
             if not torch.isfinite(out.total):
+                if verbose:
+                    print(f"    {prefix}ep {epoch:02d}/{max_epochs} | DIVERGED (non-finite loss)", flush=True)
                 return best_val, best_ep, time.perf_counter() - t0, "diverged"
             out.total.backward()
             if not all(
                 torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None
             ):
+                if verbose:
+                    print(f"    {prefix}ep {epoch:02d}/{max_epochs} | DIVERGED (non-finite grad)", flush=True)
                 return best_val, best_ep, time.perf_counter() - t0, "diverged"
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
+            tr_mse_sum += float(out.data_loss.detach().item())
+            n_tr += 1
+
+        tr_mse = tr_mse_sum / float(max(n_tr, 1))
 
         model.eval()
         val_sum = 0.0
@@ -182,14 +197,32 @@ def _train_phase1_calib(
             n_b += 1
         val_mse = val_sum / float(max(n_b, 1))
 
-        if val_mse < best_val:
+        is_best = val_mse < best_val
+        if is_best:
             best_val = val_mse
             best_ep = epoch
             stall = 0
         else:
             stall += 1
-            if stall >= patience:
-                break
+
+        if verbose:
+            ep_s = time.perf_counter() - t_ep
+            elapsed = time.perf_counter() - t0
+            best_tag = " *BEST*" if is_best else ""
+            print(
+                f"    {prefix}ep {epoch:02d}/{max_epochs} | tr_mse={tr_mse:.4e} | "
+                f"val_mse={val_mse:.4e} | stall={stall:02d}/{patience} | "
+                f"{ep_s:.1f}s (total {elapsed:.1f}s){best_tag}",
+                flush=True,
+            )
+
+        if stall >= patience:
+            if verbose:
+                print(
+                    f"    {prefix}Early stop at ep {epoch:02d} (best={best_val:.4e} @ ep {best_ep:02d})",
+                    flush=True,
+                )
+            break
 
     return best_val, best_ep, time.perf_counter() - t0, "ok"
 
@@ -230,7 +263,7 @@ def _append_csv(path: Path, fieldnames: list[str], row: dict[str, Any]) -> None:
 
 def run_stage_a(in_dim: int, dt: float, seed: int) -> None:
     """Stage A: 1 forward, 1 2nd-order backward, and 1 Implicit Midpoint step across all 10 variants."""
-    print(f"=== Stage A: Local CPU Smoke Test (in_dim={in_dim}, dt={dt}, seed={seed}) ===")
+    print(f"=== Stage A: Local CPU Smoke Test (in_dim={in_dim}, dt={dt}, seed={seed}) ===", flush=True)
     sample_cfgs: dict[str, dict[str, Any]] = {
         "mlp": {"hidden_dim": 16, "num_hidden_layers": 2},
         "bspline_kan": {"hidden_dims": [8], "grid_size": 5},
@@ -265,13 +298,15 @@ def run_stage_a(in_dim: int, dt: float, seed: int) -> None:
             )
             print(
                 f"  [PASS] {arch:12s} | {mode:13s} | params={model.engine.count_allocated_params():5d} "
-                f"| iters={iters} | max_res={max_res:.2e}"
+                f"| iters={iters} | max_res={max_res:.2e}",
+                flush=True,
             )
-    print("=== Stage A PASSED (10/10 variants) ===")
+    print("=== Stage A PASSED (10/10 variants) ===", flush=True)
 
 
 def run_stage_b(args: argparse.Namespace) -> None:
     """Stage B: MLP Capacity-Ceiling Elbow Sweep on calib.h5."""
+    verbose = not getattr(args, "quiet", False)
     z_tr, dz_tr, z_va, dz_va, mean, scale, s_deriv = _load_calib_h5(
         Path(args.calib_h5), seed=args.seed, system=args.system
     )
@@ -285,8 +320,12 @@ def run_stage_b(args: argparse.Namespace) -> None:
     fields = ["system", "depth", "width", "params", "best_val_mse", "best_epoch", "wall_s", "status"]
     out_csv = Path(args.out_csv)
 
-    print(f"=== Stage B: MLP Elbow Sweep ({args.system}, {len(grid)} configs, seed={args.seed}) ===")
-    for depth, width in grid:
+    print(
+        f"=== Stage B: MLP Elbow Sweep ({args.system}, {len(grid)} configs, "
+        f"train_states={len(z_tr):,}, val_states={len(z_va):,}, seed={args.seed}) ===",
+        flush=True,
+    )
+    for idx, (depth, width) in enumerate(grid, start=1):
         seed_everything(args.seed)
         model = build_model(
             "mlp",
@@ -297,8 +336,22 @@ def run_stage_b(args: argparse.Namespace) -> None:
             scale=scale,
         )
         n_params = model.engine.count_allocated_params()
+        tag = f"MLP {depth}x{width}"
+        print(
+            f"  --> ({idx}/{len(grid)}) Starting [{tag}] | params={n_params:,} | max_epochs={args.epochs}",
+            flush=True,
+        )
         val_mse, best_ep, wall_s, status = _train_phase1_calib(
-            model, z_tr, dz_tr, z_va, dz_va, s_deriv, seed=args.seed, max_epochs=args.epochs
+            model,
+            z_tr,
+            dz_tr,
+            z_va,
+            dz_va,
+            s_deriv,
+            seed=args.seed,
+            max_epochs=args.epochs,
+            tag=tag,
+            verbose=verbose,
         )
         row = {
             "system": args.system,
@@ -312,8 +365,9 @@ def run_stage_b(args: argparse.Namespace) -> None:
         }
         _append_csv(out_csv, fields, row)
         print(
-            f"  [MLP {depth}x{width:3d}] params={n_params:7d} | val_mse={val_mse:.4e} "
-            f"(ep {best_ep:02d}) | {wall_s:.1f}s | {status}"
+            f"  [DONE {tag:9s}] params={n_params:7d} | best_val_mse={val_mse:.4e} "
+            f"(ep {best_ep:02d}) | {wall_s:.1f}s | {status}",
+            flush=True,
         )
 
 
@@ -322,6 +376,7 @@ def run_stage_c(args: argparse.Namespace) -> None:
     if args.param_ceiling is None or args.param_ceiling <= 0:
         raise ValueError("Stage C requires --param-ceiling (the frozen Stage B MLP parameter count).")
 
+    verbose = not getattr(args, "quiet", False)
     z_tr, dz_tr, z_va, dz_va, mean, scale, s_deriv = _load_calib_h5(
         Path(args.calib_h5), seed=args.seed, system=args.system
     )
@@ -349,9 +404,10 @@ def run_stage_c(args: argparse.Namespace) -> None:
 
     print(
         f"=== Stage C: KAN Depth Pilots ({args.system}, ceiling={args.param_ceiling:,}, "
-        f"{len(jobs)} jobs, seed={args.seed}) ==="
+        f"{len(jobs)} jobs, train_states={len(z_tr):,}, val_states={len(z_va):,}, seed={args.seed}) ===",
+        flush=True,
     )
-    for arch, depth in jobs:
+    for idx, (arch, depth) in enumerate(jobs, start=1):
         hidden_dims, max_res, n_params = _solve_kan_width_for_ceiling(
             arch, depth, in_dim, args.param_ceiling
         )
@@ -365,8 +421,23 @@ def run_stage_c(args: argparse.Namespace) -> None:
             mean=mean,
             scale=scale,
         )
+        tag = f"{arch} d={depth}"
+        print(
+            f"  --> ({idx}/{len(jobs)}) Starting [{tag}] | dims={hidden_dims} res={max_res} "
+            f"| params={n_params:,}/{args.param_ceiling:,} | max_epochs={args.epochs}",
+            flush=True,
+        )
         val_mse, best_ep, wall_s, status = _train_phase1_calib(
-            model, z_tr, dz_tr, z_va, dz_va, s_deriv, seed=args.seed, max_epochs=args.epochs
+            model,
+            z_tr,
+            dz_tr,
+            z_va,
+            dz_va,
+            s_deriv,
+            seed=args.seed,
+            max_epochs=args.epochs,
+            tag=tag,
+            verbose=verbose,
         )
         row = {
             "system": args.system,
@@ -383,8 +454,9 @@ def run_stage_c(args: argparse.Namespace) -> None:
         }
         _append_csv(out_csv, fields, row)
         print(
-            f"  [{arch:11s} d={depth}] dims={hidden_dims} res={max_res} params={n_params:7d} "
-            f"| val_mse={val_mse:.4e} (ep {best_ep:02d}) | {wall_s:.1f}s | {status}"
+            f"  [DONE {tag:15s}] dims={hidden_dims} res={max_res} params={n_params:7d} "
+            f"| best_val_mse={val_mse:.4e} (ep {best_ep:02d}) | {wall_s:.1f}s | {status}",
+            flush=True,
         )
 
 
@@ -404,6 +476,7 @@ def main() -> None:
     )
     parser.add_argument("--param-ceiling", type=int, default=None, help="Required for Stage C.")
     parser.add_argument("--out-csv", default="calib_results.csv")
+    parser.add_argument("--quiet", action="store_true", help="Suppress per-epoch progress lines.")
     args = parser.parse_args()
 
     if args.stage == "A":
