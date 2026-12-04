@@ -837,8 +837,8 @@ class FourPhaseTrainer:
         surviving_rounds = 0
 
         for r in range(1, p4.max_rounds + 1):
-            prune_stats = self.model.engine.apply_pruning_step(
-                p4.prune_fraction, x_val=z_val_prune_dev
+            prune_stats = self.model.apply_pruning_step(
+                p4.prune_fraction, z_val=z_val_prune_dev
             )
             self._log(
                 f"[P4 PRUNE] Round {r}/{p4.max_rounds}: active={prune_stats['active_params']:,}/"
