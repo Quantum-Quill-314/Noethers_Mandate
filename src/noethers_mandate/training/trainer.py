@@ -41,6 +41,7 @@ from noethers_mandate.training.losses import (
     rollout_loss,
     topology_aware_residual,
 )
+from noethers_mandate.models.base import BaseNeuralEngine
 
 DynamicalModel = HamiltonianWrapper | UnconstrainedWrapper
 EnergyFn = Callable[[torch.Tensor], torch.Tensor]
@@ -193,6 +194,7 @@ class FourPhaseTrainer:
         periodic_mask: torch.Tensor | None = None,
         device: torch.device | str = "cpu",
         verbose: bool = True,
+        rebuild_model_fn: Callable[[int], DynamicalModel | BaseNeuralEngine] | None = None,
     ) -> None:
         self.device = torch.device(device)
         self.model = model.to(device=self.device, dtype=torch.float64)
@@ -209,6 +211,7 @@ class FourPhaseTrainer:
             else None
         )
         self.verbose = bool(verbose)
+        self.rebuild_model_fn = rebuild_model_fn
 
     def _log(self, msg: str) -> None:
         if self.verbose:
@@ -236,7 +239,7 @@ class FourPhaseTrainer:
             )
             self._log(f"[RED ABORT] [P{phase} E{epoch:02d}] {cause}")
             if restore_ckpt is not None and (self.ckpt.ckpt_dir / restore_ckpt).exists():
-                self.ckpt.load_best_checkpoint(restore_ckpt, self.model, map_location=self.device)
+                self.ckpt.load_best_checkpoint(restore_ckpt, self.model, map_location=self.device,rebuild_model_fn=self.rebuild_model_fn,)
             self.ckpt.update_status(
                 status="diverged_training",
                 phase=phase,
@@ -524,218 +527,239 @@ class FourPhaseTrainer:
         rollout_train_loader: DataLoader[Any],
         rollout_val_loader: DataLoader[Any],
         z_val_prune: torch.Tensor,
+        start_phase: int = 1,
     ) -> dict[str, Any]:
         """Execute Phases 1 -> 2 -> 3 -> 4 sequentially with full SoT telemetry."""
-        self.ckpt.update_status("running", phase=1, epoch=0)
+        if start_phase not in (1, 3):
+            raise ValueError(f"start_phase must be 1 or 3, got {start_phase}.")
+
         summary: dict[str, Any] = {"status": "completed", "phase4_surviving_rounds": 0}
         run_tag = f"{self.ckpt.system}/{self.ckpt.arch}_{self.ckpt.mode}/seed_{self.ckpt.seed}"
-        self._log(f"=== Starting Run: {run_tag} (device={self.device}) ===")
 
-        # -------------------- PHASE 1: Gradient Anchor --------------------
-        p1 = self.cfg.phase1
-        self._log(f"=== Phase 1: Gradient Anchor (max_epochs={p1.max_epochs}, lr={p1.lr:.1e}) ===")
-        opt = self._make_optimizer(p1.lr)
-        best_val = math.inf
-        stall = 0
+        if start_phase == 1:
+            self.ckpt.update_status("running", phase=1, epoch=0)
+            self._log(f"=== Starting Run: {run_tag} (device={self.device}) ===")
 
-        for epoch in range(1, p1.max_epochs + 1):
-            t_ep = time.perf_counter()
-            tr = self._run_derivative_epoch(
-                deriv_train_loader, opt, p1.l1_weight, p1.entropy_weight
-            )
-            if self._check_divergence_abort(
-                int(tr["diverged_batches"]), int(tr["total_batches"]), 1, epoch, "phase1_best.pt"
-            ):
-                return {"status": "diverged_training", "phase": 1, "epoch": epoch}
+            # -------------------- PHASE 1: Gradient Anchor --------------------
+            p1 = self.cfg.phase1
+            self._log(f"=== Phase 1: Gradient Anchor (max_epochs={p1.max_epochs}, lr={p1.lr:.1e}) ===")
+            opt = self._make_optimizer(p1.lr)
+            best_val = math.inf
+            stall = 0
 
-            val_mse = self._eval_derivative(deriv_val_loader)
-            is_best = val_mse < best_val
-            if is_best:
-                best_val = val_mse
-                stall = 0
-                self.ckpt.save_best_checkpoint(
-                    "phase1_best.pt", self.model, phase=1, epoch=epoch, metrics={"val_mse": val_mse}
+            for epoch in range(1, p1.max_epochs + 1):
+                t_ep = time.perf_counter()
+                tr = self._run_derivative_epoch(
+                    deriv_train_loader, opt, p1.l1_weight, p1.entropy_weight
                 )
-            else:
-                stall += 1
+                if self._check_divergence_abort(
+                    int(tr["diverged_batches"]), int(tr["total_batches"]), 1, epoch, "phase1_best.pt"
+                ):
+                    return {"status": "diverged_training", "phase": 1, "epoch": epoch}
 
-            wall_s = time.perf_counter() - t_ep
-            self.ckpt.save_resume_checkpoint(self.model, opt, None, phase=1, epoch=epoch)
-            self.ckpt.append_train_log(
-                {
-                    "phase": 1,
-                    "epoch": epoch,
-                    "lr": p1.lr,
-                    "is_best_ckpt": int(is_best),
-                    "loss_total": tr["loss_total"],
-                    "loss_mse_pure": tr["loss_mse_pure"],
-                    "loss_l1": tr["loss_l1"],
-                    "loss_entropy": tr["loss_entropy"],
-                    "val_mse_pure": val_mse,
-                    "val_energy_err": "NA",
-                    "fwd_ms_per_step": tr["fwd_ms_per_step"],
-                    "bwd_ms_per_step": tr["bwd_ms_per_step"],
-                    "epoch_wall_s": wall_s,
-                    "diverged_batches": tr["diverged_batches"],
-                    "peak_vram_gb": _peak_vram_gb(self.device),
-                }
-            )
-            self.ckpt.update_status("running", phase=1, epoch=epoch)
-
-            div_str = _format_div(int(tr["diverged_batches"]), int(tr["total_batches"]))
-            best_tag = " *BEST*" if is_best else ""
-            self._log(
-                f"[P1 E{epoch:02d}] lr={p1.lr:.1e} | tr_mse={tr['loss_mse_pure']:.3e} | "
-                f"val_mse={val_mse:.3e} | div={div_str} | "
-                f"fwd={tr['fwd_ms_per_step']:.1f}ms bwd={tr['bwd_ms_per_step']:.1f}ms | "
-                f"{wall_s:.2f}s{best_tag}"
-            )
-            if stall >= p1.patience:
-                self._log(f"[P1 STOP] Early stopping triggered after {stall} stalled epochs.")
-                break
-
-        self.ckpt.load_best_checkpoint("phase1_best.pt", self.model, map_location=self.device)
-        summary["phase1_best_val_mse"] = best_val
-
-        # -------------------- PHASE 2: Basis Resolution & Parity --------------------
-        p2 = self.cfg.phase2
-        engine = self.model.engine
-        self._log(
-            f"=== Phase 2: Basis Resolution & Parity (max_epochs={p2.max_epochs}, "
-            f"can_expand={engine.can_expand}, schedule={list(p2.resolution_schedule)}) ==="
-        )
-        opt = self._make_optimizer(p2.lr)
-        best_p2_val = best_val
-        self.ckpt.save_best_checkpoint(
-            "phase2_best.pt", self.model, phase=2, epoch=0, metrics={"val_mse": best_p2_val}
-        )
-
-        res_queue: list[int] = []
-        if engine.can_expand and p2.resolution_schedule:
-            cur_res = engine.basis_resolution or 0
-            res_queue = [r for r in p2.resolution_schedule if r > cur_res]
-
-        epochs_at_res = 0
-        val_stall = 0
-        pre_jump_val: float | None = None
-        best_at_curr_res = best_p2_val
-        jumped_once = False
-
-        for epoch in range(1, p2.max_epochs + 1):
-            t_ep = time.perf_counter()
-            tr = self._run_derivative_epoch(
-                deriv_train_loader, opt, p2.l1_weight, p2.entropy_weight
-            )
-            if self._check_divergence_abort(
-                int(tr["diverged_batches"]), int(tr["total_batches"]), 2, epoch, "phase2_best.pt"
-            ):
-                return {"status": "diverged_training", "phase": 2, "epoch": epoch}
-
-            val_mse = self._eval_derivative(deriv_val_loader)
-            epochs_at_res += 1
-
-            is_best = val_mse < best_p2_val
-            if is_best:
-                best_p2_val = val_mse
-                self.ckpt.save_best_checkpoint(
-                    "phase2_best.pt", self.model, phase=2, epoch=epoch, metrics={"val_mse": val_mse}
-                )
-
-            if val_mse < best_at_curr_res:
-                best_at_curr_res = val_mse
-                val_stall = 0
-            else:
-                val_stall += 1
-
-            wall_s = time.perf_counter() - t_ep
-            active_params = engine.count_active_params()
-            self.ckpt.save_resume_checkpoint(
-                self.model,
-                opt,
-                None,
-                phase=2,
-                epoch=epoch,
-                extra_state={"val_stall_count": val_stall, "epochs_at_res": epochs_at_res},
-            )
-            self.ckpt.append_train_log(
-                {
-                    "phase": 2,
-                    "epoch": epoch,
-                    "lr": p2.lr,
-                    "is_best_ckpt": int(is_best),
-                    "loss_total": tr["loss_total"],
-                    "loss_mse_pure": tr["loss_mse_pure"],
-                    "loss_l1": tr["loss_l1"],
-                    "loss_entropy": tr["loss_entropy"],
-                    "val_mse_pure": val_mse,
-                    "val_energy_err": "NA",
-                    "fwd_ms_per_step": tr["fwd_ms_per_step"],
-                    "bwd_ms_per_step": tr["bwd_ms_per_step"],
-                    "epoch_wall_s": wall_s,
-                    "diverged_batches": tr["diverged_batches"],
-                    "peak_vram_gb": _peak_vram_gb(self.device),
-                    "basis_res": engine.basis_resolution,
-                    "epochs_at_res": epochs_at_res,
-                    "val_stall_count": val_stall,
-                    "active_params": active_params,
-                }
-            )
-            self.ckpt.update_status("running", phase=2, epoch=epoch)
-
-            div_str = _format_div(int(tr["diverged_batches"]), int(tr["total_batches"]))
-            best_tag = " *BEST*" if is_best else ""
-            res_str = str(engine.basis_resolution) if engine.basis_resolution is not None else "NA"
-            self._log(
-                f"[P2 E{epoch:02d}] lr={p2.lr:.1e} | tr_mse={tr['loss_mse_pure']:.3e} | "
-                f"val_mse={val_mse:.3e} | res={res_str} (ep {epochs_at_res}/{p2.max_epochs_per_res}, "
-                f"stall={val_stall}) | active={active_params:,} | div={div_str} | "
-                f"{wall_s:.2f}s{best_tag}"
-            )
-
-            if engine.can_expand:
-                step_finished = (val_stall > p2.stall_patience) or (
-                    epochs_at_res >= p2.max_epochs_per_res
-                )
-                if step_finished:
-                    if jumped_once and pre_jump_val is not None:
-                        rel_gain = (pre_jump_val - best_at_curr_res) / max(pre_jump_val, 1e-12)
-                        if rel_gain < p2.min_jump_improvement:
-                            self._log(
-                                f"[P2 STOP] Gain {rel_gain * 100:.2f}% < "
-                                f"{p2.min_jump_improvement * 100:.1f}%; reloading best pre-jump weights."
-                            )
-                            break
-
-                    if not res_queue:
-                        break
-
-                    old_res = engine.basis_resolution
-                    next_res = res_queue.pop(0)
-                    pre_jump_val = best_p2_val
-                    engine.expand_basis(next_res)
-                    new_alloc = engine.count_allocated_params()
-                    if new_alloc > p2.param_ceiling:
-                        self._log(
-                            f"[P2 STOP] Resolution {next_res} ({new_alloc:,} params) exceeds "
-                            f"ceiling ({p2.param_ceiling:,}); reloading best checkpoint."
-                        )
-                        break
-                    self._log(
-                        f"[P2 EXPAND] Basis resolution {old_res} -> {next_res} "
-                        f"(alloc_params={new_alloc:,}); rebuilding AdamW."
+                val_mse = self._eval_derivative(deriv_val_loader)
+                is_best = val_mse < best_val
+                if is_best:
+                    best_val = val_mse
+                    stall = 0
+                    self.ckpt.save_best_checkpoint(
+                        "phase1_best.pt", self.model, phase=1, epoch=epoch, metrics={"val_mse": val_mse}
                     )
-                    opt = self._make_optimizer(p2.lr)
-                    epochs_at_res = 0
-                    val_stall = 0
-                    best_at_curr_res = math.inf
-                    jumped_once = True
-            else:
-                if val_stall >= p2.mlp_patience:
-                    self._log(f"[P2 STOP] MLP parity early stopping after {val_stall} stalled epochs.")
+                else:
+                    stall += 1
+
+                wall_s = time.perf_counter() - t_ep
+                self.ckpt.save_resume_checkpoint(self.model, opt, None, phase=1, epoch=epoch)
+                self.ckpt.append_train_log(
+                    {
+                        "phase": 1,
+                        "epoch": epoch,
+                        "lr": p1.lr,
+                        "is_best_ckpt": int(is_best),
+                        "loss_total": tr["loss_total"],
+                        "loss_mse_pure": tr["loss_mse_pure"],
+                        "loss_l1": tr["loss_l1"],
+                        "loss_entropy": tr["loss_entropy"],
+                        "val_mse_pure": val_mse,
+                        "val_energy_err": "NA",
+                        "fwd_ms_per_step": tr["fwd_ms_per_step"],
+                        "bwd_ms_per_step": tr["bwd_ms_per_step"],
+                        "epoch_wall_s": wall_s,
+                        "diverged_batches": tr["diverged_batches"],
+                        "peak_vram_gb": _peak_vram_gb(self.device),
+                    }
+                )
+                self.ckpt.update_status("running", phase=1, epoch=epoch)
+
+                div_str = _format_div(int(tr["diverged_batches"]), int(tr["total_batches"]))
+                best_tag = " *BEST*" if is_best else ""
+                self._log(
+                    f"[P1 E{epoch:02d}] lr={p1.lr:.1e} | tr_mse={tr['loss_mse_pure']:.3e} | "
+                    f"val_mse={val_mse:.3e} | div={div_str} | "
+                    f"fwd={tr['fwd_ms_per_step']:.1f}ms bwd={tr['bwd_ms_per_step']:.1f}ms | "
+                    f"{wall_s:.2f}s{best_tag}"
+                )
+                if stall >= p1.patience:
+                    self._log(f"[P1 STOP] Early stopping triggered after {stall} stalled epochs.")
                     break
 
-        self.ckpt.load_best_checkpoint("phase2_best.pt", self.model, map_location=self.device)
-        summary["phase2_best_val_mse"] = best_p2_val
+            self.ckpt.load_best_checkpoint("phase1_best.pt", self.model, map_location=self.device)
+            summary["phase1_best_val_mse"] = best_val
+
+            # -------------------- PHASE 2: Basis Resolution & Parity --------------------
+            p2 = self.cfg.phase2
+            engine = self.model.engine
+            self._log(
+                f"=== Phase 2: Basis Resolution & Parity (max_epochs={p2.max_epochs}, "
+                f"can_expand={engine.can_expand}, schedule={list(p2.resolution_schedule)}) ==="
+            )
+            opt = self._make_optimizer(p2.lr)
+            best_p2_val = best_val
+            self.ckpt.save_best_checkpoint(
+                "phase2_best.pt", self.model, phase=2, epoch=0, metrics={"val_mse": best_p2_val}
+            )
+
+            res_queue: list[int] = []
+            if engine.can_expand and p2.resolution_schedule:
+                cur_res = engine.basis_resolution or 0
+                res_queue = [r for r in p2.resolution_schedule if r > cur_res]
+
+            epochs_at_res = 0
+            val_stall = 0
+            pre_jump_val: float | None = None
+            best_at_curr_res = best_p2_val
+            jumped_once = False
+
+            for epoch in range(1, p2.max_epochs + 1):
+                t_ep = time.perf_counter()
+                tr = self._run_derivative_epoch(
+                    deriv_train_loader, opt, p2.l1_weight, p2.entropy_weight
+                )
+                if self._check_divergence_abort(
+                    int(tr["diverged_batches"]), int(tr["total_batches"]), 2, epoch, "phase2_best.pt"
+                ):
+                    return {"status": "diverged_training", "phase": 2, "epoch": epoch}
+
+                val_mse = self._eval_derivative(deriv_val_loader)
+                epochs_at_res += 1
+
+                is_best = val_mse < best_p2_val
+                if is_best:
+                    best_p2_val = val_mse
+                    self.ckpt.save_best_checkpoint(
+                        "phase2_best.pt", self.model, phase=2, epoch=epoch, metrics={"val_mse": val_mse}
+                    )
+
+                if val_mse < best_at_curr_res:
+                    best_at_curr_res = val_mse
+                    val_stall = 0
+                else:
+                    val_stall += 1
+
+                wall_s = time.perf_counter() - t_ep
+                active_params = engine.count_active_params()
+                self.ckpt.save_resume_checkpoint(
+                    self.model,
+                    opt,
+                    None,
+                    phase=2,
+                    epoch=epoch,
+                    extra_state={"val_stall_count": val_stall, "epochs_at_res": epochs_at_res},
+                )
+                self.ckpt.append_train_log(
+                    {
+                        "phase": 2,
+                        "epoch": epoch,
+                        "lr": p2.lr,
+                        "is_best_ckpt": int(is_best),
+                        "loss_total": tr["loss_total"],
+                        "loss_mse_pure": tr["loss_mse_pure"],
+                        "loss_l1": tr["loss_l1"],
+                        "loss_entropy": tr["loss_entropy"],
+                        "val_mse_pure": val_mse,
+                        "val_energy_err": "NA",
+                        "fwd_ms_per_step": tr["fwd_ms_per_step"],
+                        "bwd_ms_per_step": tr["bwd_ms_per_step"],
+                        "epoch_wall_s": wall_s,
+                        "diverged_batches": tr["diverged_batches"],
+                        "peak_vram_gb": _peak_vram_gb(self.device),
+                        "basis_res": engine.basis_resolution,
+                        "epochs_at_res": epochs_at_res,
+                        "val_stall_count": val_stall,
+                        "active_params": active_params,
+                    }
+                )
+                self.ckpt.update_status("running", phase=2, epoch=epoch)
+
+                div_str = _format_div(int(tr["diverged_batches"]), int(tr["total_batches"]))
+                best_tag = " *BEST*" if is_best else ""
+                res_str = str(engine.basis_resolution) if engine.basis_resolution is not None else "NA"
+                self._log(
+                    f"[P2 E{epoch:02d}] lr={p2.lr:.1e} | tr_mse={tr['loss_mse_pure']:.3e} | "
+                    f"val_mse={val_mse:.3e} | res={res_str} (ep {epochs_at_res}/{p2.max_epochs_per_res}, "
+                    f"stall={val_stall}) | active={active_params:,} | div={div_str} | "
+                    f"{wall_s:.2f}s{best_tag}"
+                )
+
+                if engine.can_expand:
+                    step_finished = (val_stall > p2.stall_patience) or (
+                        epochs_at_res >= p2.max_epochs_per_res
+                    )
+                    if step_finished:
+                        if jumped_once and pre_jump_val is not None:
+                            rel_gain = (pre_jump_val - best_at_curr_res) / max(pre_jump_val, 1e-12)
+                            if rel_gain < p2.min_jump_improvement:
+                                self._log(
+                                    f"[P2 STOP] Gain {rel_gain * 100:.2f}% < "
+                                    f"{p2.min_jump_improvement * 100:.1f}%; reloading best pre-jump weights."
+                                )
+                                break
+
+                        if not res_queue:
+                            break
+
+                        old_res = engine.basis_resolution
+                        next_res = res_queue.pop(0)
+                        pre_jump_val = best_p2_val
+                        engine.expand_basis(next_res)
+                        new_alloc = engine.count_allocated_params()
+                        if new_alloc > p2.param_ceiling:
+                            self._log(
+                                f"[P2 STOP] Resolution {next_res} ({new_alloc:,} params) exceeds "
+                                f"ceiling ({p2.param_ceiling:,}); reloading best checkpoint."
+                            )
+                            break
+                        self._log(
+                            f"[P2 EXPAND] Basis resolution {old_res} -> {next_res} "
+                            f"(alloc_params={new_alloc:,}); rebuilding AdamW."
+                        )
+                        opt = self._make_optimizer(p2.lr)
+                        epochs_at_res = 0
+                        val_stall = 0
+                        best_at_curr_res = math.inf
+                        jumped_once = True
+                else:
+                    if val_stall >= p2.mlp_patience:
+                        self._log(f"[P2 STOP] MLP parity early stopping after {val_stall} stalled epochs.")
+                        break
+
+            self.ckpt.load_best_checkpoint(
+                "phase2_best.pt",
+                self.model,
+                map_location=self.device,
+                rebuild_model_fn=self.rebuild_model_fn,
+            )
+            summary["phase2_best_val_mse"] = best_p2_val
+        else:
+            self.ckpt.update_status("running", phase=3, epoch=0)
+            self._log(f"=== Resuming Run at Phase 3: {run_tag} (device={self.device}) ===")
+            p2_ckpt = self.ckpt.load_best_checkpoint(
+                "phase2_best.pt",
+                self.model,
+                map_location=self.device,
+                rebuild_model_fn=self.rebuild_model_fn,
+            )
+            summary["phase2_best_val_mse"] = float(p2_ckpt.get("metrics", {}).get("val_mse", math.nan))
 
         # -------------------- PHASE 3: Rollout Regime --------------------
         p3 = self.cfg.phase3

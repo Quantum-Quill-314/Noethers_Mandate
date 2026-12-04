@@ -493,8 +493,9 @@ class RunCheckpointManager:
     def _sync_basis_resolution(
         model: DynamicalModel,
         target_resolution: int | None,
+        rebuild_model_fn: Callable[[int], DynamicalModel | BaseNeuralEngine] | None = None,
     ) -> None:
-        """Auto-expand KAN basis resolution before loading higher-resolution weights."""
+        """Auto-expand KAN basis, or rebuild engine in-place on Phase 2 rollback."""
         engine = _get_engine(model)
         if target_resolution is None or not engine.can_expand:
             return
@@ -502,17 +503,22 @@ class RunCheckpointManager:
         if current is not None and target_resolution > current:
             engine.expand_basis(int(target_resolution))
         elif current is not None and target_resolution < current:
-            raise ValueError(
-                f"Cannot shrink model basis resolution from {current} to {target_resolution}."
-            )
+            if rebuild_model_fn is None:
+                raise ValueError(
+                    f"Cannot shrink model basis resolution from {current} to {target_resolution}."
+                )
+            device = next(model.parameters()).device
+            rebuilt = rebuild_model_fn(int(target_resolution))
+            model.engine = _get_engine(rebuilt).to(device=device, dtype=torch.float64)
 
     def load_best_checkpoint(
         self,
         filename: str,
         model: DynamicalModel,
         map_location: str | torch.device = "cpu",
+        rebuild_model_fn: Callable[[int], DynamicalModel | BaseNeuralEngine] | None = None,
     ) -> dict[str, Any]:
-        """Load a lightweight best checkpoint into ``model`` (auto-expanding KANs if needed)."""
+        """Load a lightweight best checkpoint into ``model`` (expanding or rebuilding KANs)."""
         if filename not in ALLOWED_BEST_CKPTS:
             raise ValueError(
                 f"Checkpoint filename '{filename}' violates the SoT checkpoint diet."
@@ -520,7 +526,11 @@ class RunCheckpointManager:
         target = self.ckpt_dir / filename
         payload: dict[str, Any] = torch.load(target, map_location=map_location, weights_only=False)
 
-        self._sync_basis_resolution(model, payload.get("basis_resolution"))
+        self._sync_basis_resolution(
+            model,
+            payload.get("basis_resolution"),
+            rebuild_model_fn=rebuild_model_fn,
+        )
         model.load_state_dict(payload["model_state_dict"])
 
         if "pruning_masks" in payload:

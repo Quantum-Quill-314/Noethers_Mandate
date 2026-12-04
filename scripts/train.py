@@ -351,16 +351,17 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         mode=args.mode,
         seed=args.seed,
     )
-    ckpt_mgr.write_meta(
-        model=model,
-        s_deriv=s_deriv,
-        s_state=s_state,
-        backward_mode=args.backward_mode,
-        param_ceiling=param_ceiling,
-        system_config=cfg,
-        characteristic_lyapunov_time=t_lambda,
-        dataloader_seed=args.seed,
-    )
+    if not ckpt_mgr.meta_path.exists():
+        ckpt_mgr.write_meta(
+            model=model,
+            s_deriv=s_deriv,
+            s_state=s_state,
+            backward_mode=args.backward_mode,
+            param_ceiling=param_ceiling,
+            system_config=cfg,
+            characteristic_lyapunov_time=t_lambda,
+            dataloader_seed=args.seed,
+        )
 
     im_cfg = ImplicitMidpointConfig(
         tol=float(cfg["integrator"]["tol"]),
@@ -436,6 +437,19 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     t_prune = torch.linspace(0, val_traj.shape[1] - 1, steps=32).round().long()
     z_val_prune = val_traj[:, t_prune, :].reshape(-1, sys_obj.dim)
 
+    def _rebuild_model(target_res: int) -> Any:
+        rebuilt_kwargs = dict(model_kwargs)
+        if args.arch in _KAN_RES_KEY:
+            rebuilt_kwargs[_KAN_RES_KEY[args.arch]] = int(target_res)
+        return build_model(
+            arch=args.arch,
+            mode=args.mode,
+            in_dim=sys_obj.dim,
+            config=rebuilt_kwargs,
+            mean=mean_z,
+            scale=s_state,
+        ).to(device=device, dtype=torch.float64)
+
     trainer = FourPhaseTrainer(
         model=model,
         integrator=integrator,
@@ -446,6 +460,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         energy_fn=sys_obj.hamiltonian,
         device=device,
         verbose=not args.quiet,
+        rebuild_model_fn=_rebuild_model,
     )
     return trainer.fit(
         deriv_train_loader=deriv_train_loader,
@@ -453,6 +468,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         rollout_train_loader=rollout_train_loader,
         rollout_val_loader=rollout_val_loader,
         z_val_prune=z_val_prune,
+        start_phase=getattr(args, "start_phase", 1),
     )
 
 
@@ -470,6 +486,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", default="auto", help="'auto', 'cuda', or 'cpu'.")
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--runs-root", default="runs")
+    parser.add_argument("--start-phase", type=int, choices=(1, 3), default=1)
     parser.add_argument("--quiet", action="store_true")
     return parser
 
