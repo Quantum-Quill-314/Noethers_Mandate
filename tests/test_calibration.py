@@ -199,3 +199,21 @@ def test_load_calib_h5_stratified_split(tmp_path: Path) -> None:
     va_counts = dict(zip(*np.unique(z_va[:, 0].numpy().astype(int), return_counts=True)))
     assert tr_counts == {0: 8 * steps, 1: 8 * steps, 2: 8 * steps}
     assert va_counts == {0: 2 * steps, 1: 2 * steps, 2: 2 * steps}
+
+def test_resolve_device_and_phase1_device_arg() -> None:
+    """Verify _resolve_device handles explicit cpu/auto and _train_phase1_calib accepts device."""
+    assert calib_mod._resolve_device("cpu") == torch.device("cpu")
+    auto_dev = calib_mod._resolve_device("auto")
+    assert auto_dev.type in ("cpu", "cuda")
+
+    model = calib_mod.build_model(
+        "mlp", "symplectic", in_dim=4, config={"hidden_dim": 8, "num_hidden_layers": 2}
+    )
+    z = torch.randn((16, 4), dtype=torch.float64)
+    dz = torch.randn((16, 4), dtype=torch.float64)
+    s_deriv = torch.ones(4, dtype=torch.float64)
+
+    val_mse, best_ep, _, status = calib_mod._train_phase1_calib(
+        model, z, dz, z, dz, s_deriv, seed=69, max_epochs=1, batch_size=8, verbose=False, device=torch.device("cpu")
+    )
+    assert status == "ok" and best_ep == 1 and np.isfinite(val_mse)

@@ -48,6 +48,12 @@ _STAGE_C_MAX_RES: dict[str, tuple[str, int]] = {
 }
 
 
+def _resolve_device(device_arg: str) -> torch.device:
+    if device_arg == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device_arg)
+
+
 def _compute_analytical_dz(z_np: np.ndarray, system: str, attrs: dict[str, Any]) -> np.ndarray:
     """Compute exact analytical derivatives dz/dt in float64 when not stored in calib.h5."""
     if system == "henon_heiles":
@@ -166,6 +172,7 @@ def _train_phase1_calib(
     entropy_weight: float = 1e-4,
     tag: str = "",
     verbose: bool = True,
+    device: torch.device = torch.device("cpu"),
 ) -> tuple[float, int, float, str]:
     """Run Phase 1 (Gradient Anchor) on calib split; return (best_val_mse, best_ep, wall_s, status)."""
     worker_fn, gen = make_dataloader_seeding(seed)
@@ -178,6 +185,8 @@ def _train_phase1_calib(
     )
     va_loader = DataLoader(TensorDataset(z_va, dz_va), batch_size=batch_size, shuffle=False)
 
+    model = model.to(device)
+    s_deriv = s_deriv.to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
     best_val = math.inf
     best_ep = 0
@@ -192,6 +201,7 @@ def _train_phase1_calib(
         n_tr = 0
 
         for zb, dzb in tr_loader:
+            zb, dzb = zb.to(device), dzb.to(device)
             opt.zero_grad(set_to_none=True)
             out = derivative_loss(
                 model, zb, dzb, s_deriv, l1_weight=l1_weight, entropy_weight=entropy_weight
@@ -224,6 +234,7 @@ def _train_phase1_calib(
         val_sum = 0.0
         n_b = 0
         for zb, dzb in va_loader:
+            zb, dzb = zb.to(device), dzb.to(device)
             out_v = derivative_loss(model, zb, dzb, s_deriv)
             val_sum += float(out_v.data_loss.detach().item())
             n_b += 1
@@ -324,13 +335,15 @@ def run_stage_a(in_dim: int, dt: float, seed: int) -> None:
                 else getattr(stats, "iterations", 0)
             )
             max_res = (
-                stats.get("max_residual", stats.get("residual", 0.0))
+                stats.get("max_residual", stats.get("max_res", 0.0))
                 if isinstance(stats, dict)
                 else getattr(stats, "max_residual", 0.0)
             )
+            iters_val = int(iters.max().item()) if isinstance(iters, torch.Tensor) else int(iters)
+            res_val = float(max_res.max().item()) if isinstance(max_res, torch.Tensor) else float(max_res)
             print(
                 f"  [PASS] {arch:12s} | {mode:13s} | params={model.engine.count_allocated_params():5d} "
-                f"| iters={iters} | max_res={max_res:.2e}",
+                f"| iters={iters_val} | max_res={res_val:.2e}",
                 flush=True,
             )
     print("=== Stage A PASSED (10/10 variants) ===", flush=True)
@@ -341,6 +354,7 @@ def run_stage_b(args: argparse.Namespace) -> None:
     verbose = not getattr(args, "quiet", False)
     stride = int(getattr(args, "stride", 1))
     batch_size = int(getattr(args, "batch_size", 256))
+    device = _resolve_device(getattr(args, "device", "auto"))
 
     z_tr, dz_tr, z_va, dz_va, mean, scale, s_deriv = _load_calib_h5(
         Path(args.calib_h5), seed=args.seed, system=args.system, stride=stride
@@ -357,7 +371,7 @@ def run_stage_b(args: argparse.Namespace) -> None:
 
     print(
         f"=== Stage B: MLP Elbow Sweep ({args.system}, {len(grid)} configs, "
-        f"stride={stride}, batch_size={batch_size}, "
+        f"device={device}, stride={stride}, batch_size={batch_size}, "
         f"train_states={len(z_tr):,}, val_states={len(z_va):,}, seed={args.seed}) ===",
         flush=True,
     )
@@ -389,6 +403,7 @@ def run_stage_b(args: argparse.Namespace) -> None:
             batch_size=batch_size,
             tag=tag,
             verbose=verbose,
+            device=device,
         )
         row = {
             "system": args.system,
@@ -416,6 +431,7 @@ def run_stage_c(args: argparse.Namespace) -> None:
     verbose = not getattr(args, "quiet", False)
     stride = int(getattr(args, "stride", 1))
     batch_size = int(getattr(args, "batch_size", 256))
+    device = _resolve_device(getattr(args, "device", "auto"))
 
     z_tr, dz_tr, z_va, dz_va, mean, scale, s_deriv = _load_calib_h5(
         Path(args.calib_h5), seed=args.seed, system=args.system, stride=stride
@@ -444,7 +460,7 @@ def run_stage_c(args: argparse.Namespace) -> None:
 
     print(
         f"=== Stage C: KAN Depth Pilots ({args.system}, ceiling={args.param_ceiling:,}, "
-        f"{len(jobs)} jobs, stride={stride}, batch_size={batch_size}, "
+        f"{len(jobs)} jobs, device={device}, stride={stride}, batch_size={batch_size}, "
         f"train_states={len(z_tr):,}, val_states={len(z_va):,}, seed={args.seed}) ===",
         flush=True,
     )
@@ -480,6 +496,7 @@ def run_stage_c(args: argparse.Namespace) -> None:
             batch_size=batch_size,
             tag=tag,
             verbose=verbose,
+            device=device,
         )
         row = {
             "system": args.system,
@@ -513,6 +530,11 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--stride", type=int, default=1, help="Temporal stride along trajectories.")
     parser.add_argument("--batch-size", type=int, default=256, help="Mini-batch size for Phase 1.")
+    parser.add_argument(
+        "--device",
+        default="auto",
+        help="Compute device: 'auto', 'cuda', or 'cpu'.",
+    )
     parser.add_argument(
         "--subset",
         default=None,
