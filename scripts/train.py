@@ -1,7 +1,7 @@
 """Production 4-Phase Training CLI for The Noether Mandate (strict torch.float64).
 
 Wires frozen system YAML configs and train/val HDF5 splits into ``FourPhaseTrainer``:
-- Knob A (Phases 1–2): Seeded per-epoch, per-trajectory subsampling (default K=750
+- Knob A (Phases 1–2): Seeded per-epoch, per-trajectory subsampling (default K=850
   states/trajectory for train; deterministic evenly spaced grid for val).
 - Knob B (Phases 3–4): Seeded per-epoch, per-trajectory rollout window slicing
   (default S=16 windows/trajectory of length H+1=16 for train; fixed evenly spaced
@@ -177,7 +177,7 @@ class PerTrajectoryDerivativeDataset(IterableDataset[tuple[torch.Tensor, torch.T
         self,
         trajectories: torch.Tensor,
         vector_field_fn: Callable[[torch.Tensor], torch.Tensor],
-        k_per_traj: int = 750,
+        k_per_traj: int = 850,
         batch_size: int = 1024,
         seed: int = 69,
         shuffle: bool = True,
@@ -478,11 +478,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--arch", choices=VALID_ARCHITECTURES, required=True)
     parser.add_argument("--mode", choices=VALID_MODES, required=True)
     parser.add_argument("--seed", type=int, choices=PRODUCTION_SEEDS, default=69)
-    parser.add_argument("--k-per-traj", type=int, default=750, help="Knob A: states/traj/epoch.")
+    parser.add_argument("--k-per-traj", type=int, default=850, help="Knob A: states/traj/epoch.")
     parser.add_argument("--s-per-traj", type=int, default=16, help="Knob B: windows/traj/epoch.")
     parser.add_argument("--deriv-batch-size", type=int, default=1024)
     parser.add_argument("--rollout-batch-size", type=int, default=256)
-    parser.add_argument("--backward-mode", choices=("unrolled", "ift"), default="unrolled")
+    parser.add_argument("--backward-mode", choices=("unrolled", "ift"), default="ift")
     parser.add_argument("--device", default="auto", help="'auto', 'cuda', or 'cpu'.")
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--runs-root", default="runs")
