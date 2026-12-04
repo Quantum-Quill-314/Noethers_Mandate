@@ -45,12 +45,16 @@ calibration:
     bspline_kan:
       hidden_dims: [20, 20, 20]
       grid_size: 10
+      resolution_schedule: [5, 8, 10]
     cheb_kan:
       hidden_dims: [25, 25, 25]
       degree: 8
+      resolution_schedule: [4, 6, 8]
     fourier_kan:
       hidden_dims: [18, 18, 18]
       harmonics: 8
+      resolution_schedule: [4, 6, 8]
     wav_kan:
       hidden_dims: [15, 15, 15]
-      num_wavlets: 8
+      num_wavelets: 8
+      resolution_schedule: [4, 6, 8]
