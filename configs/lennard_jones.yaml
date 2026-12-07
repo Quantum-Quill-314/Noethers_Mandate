@@ -1,23 +1,23 @@
 # ==============================================================================
 # The Noether Mandate — Universe #4: 60D (10-Body) Lennard-Jones Gas
-# Status: CANDIDATE (Gate 3 — pending Gate 4 GLRK4 check & dual-box Gate 5 lock)
+# Status: FROZEN (Gate 5 locked — ready for Gate 6 data synthesis)
 # ==============================================================================
 
 system: "lennard_jones"
-status: "candidate"                      # Flips to "frozen" at Gate 6 before full synthesis
+status: "frozen"
 
 physics:
   n_particles: 10                        # 10 Argon atoms in 3D (30 DoF, 60D phase space)
   mass: 1.0                              # Reduced Argon mass m
   epsilon: 1.0                           # Reduced potential well depth
   sigma: 1.0                             # Reduced atomic diameter
-  l_box: 6.0                             # Candidate cubic box length (Gate 5 tests 5.5 vs 6.0)
+  l_box: 6.0                             # Locked cubic box length (rho = 0.0463)
   r_on: 2.0                              # Inner radius of C^2 quintic switching window
-  r_c: 2.5                               # Outer cutoff radius (strictly < l_box / 2)
+  r_c: 2.5                               # Outer cutoff radius (strictly < l_box / 2 = 3.0)
   r_sep: 1.0                             # Minimum initial pair separation (r >= sigma)
 
 integrator:
-  dt: 0.00025                            # Candidate physical step (to be verified in Gate 4)
+  dt: 0.00025                            # Gate 4 locked step (< 1e-10 energy-drift floor)
   tol: 1.0e-12                           # Scaled l_inf equation-residual acceptance threshold
   max_fp_iters: 30                       # Fixed-point iteration cap before damped Newton fallback
   max_newton_iters: 20                   # Damped Newton iteration cap for stiff collisions
@@ -26,9 +26,9 @@ sampling:
   data_seed: 69                          # Master seed for IC generation, FTLE twins, and splits
   temp_min: 0.25                         # Lower kinetic temperature bound (mild gas chaos)
   temp_max: 1.0                          # Upper kinetic temperature bound (energetic collisions)
-  equil_time: 2.0                        # Short NVE burn-in (400 steps at dt=0.005) to relax lattice
+  equil_time: 2.0                        # NVE burn-in (8,000 steps at dt=0.00025) to relax lattice
   candidate_pool_size: 2400              # Admissible pool before Low/Mid/High FTLE stratification
-  ftle_horizon: 15.0                     # Physical time window for twin-trajectory FTLE estimation
+  ftle_horizon: 5.0                      # Verified zero-saturation twin-trajectory FTLE window
   ftle_eps: 1.0e-8                       # Initial Euclidean perturbation norm ||delta_z_0||
   splits:
     calib: 120                           # Pre-game calibration only (40 per FTLE stratum)
@@ -37,6 +37,6 @@ sampling:
     test: 180                            # Strictly quarantined final evaluation (60 per FTLE stratum)
 
 horizon:
-  characteristic_lyapunov_time: null     # Locked in Gate 5
-  T_eval: null                           # Locked in Gate 5 (5-10 * T_lambda)
-  eval_steps: null                       # Locked in Gate 5 (floor(T_eval / dt))
+  characteristic_lyapunov_time: 0.5934   # Locked in Gate 5 (L_box = 6.0, median chaotic FTLE = 1.68526)
+  T_eval: 4.154                          # Locked at 7 * T_lambda (within SoT 5-10 T_lambda window)
+  eval_steps: 16614                      # floor(T_eval / dt) (~10.2 GB total float64 HDF5)

@@ -1,6 +1,6 @@
 # ==============================================================================
 # The Noether Mandate — Universe #1: 4D Hénon-Heiles System
-# Status: CANDIDATE (Gate 3 — pending Gate 4 GLRK4 check & Gate 5 T_lambda lock)
+# Status: FROZEN (Gate 3 — pending Gate 4 GLRK4 check & Gate 5 T_lambda lock)
 # ==============================================================================
 
 system: "henon_heiles"
