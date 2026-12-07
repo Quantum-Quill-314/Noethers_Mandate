@@ -37,6 +37,7 @@ from noethers_mandate.integrators.implicit_midpoint import ImplicitMidpointInteg
 from noethers_mandate.models.wrappers import HamiltonianWrapper, UnconstrainedWrapper
 from noethers_mandate.training.checkpoints import RunCheckpointManager
 from noethers_mandate.training.losses import (
+    StateDiffFn,
     derivative_loss,
     rollout_loss,
     topology_aware_residual,
@@ -195,6 +196,7 @@ class FourPhaseTrainer:
         device: torch.device | str = "cpu",
         verbose: bool = True,
         rebuild_model_fn: Callable[[int], DynamicalModel | BaseNeuralEngine] | None = None,
+        state_diff_fn: StateDiffFn | None = None,
     ) -> None:
         self.device = torch.device(device)
         self.model = model.to(device=self.device, dtype=torch.float64)
@@ -212,6 +214,7 @@ class FourPhaseTrainer:
         )
         self.verbose = bool(verbose)
         self.rebuild_model_fn = rebuild_model_fn
+        self.state_diff_fn = state_diff_fn
 
     def _log(self, msg: str) -> None:
         if self.verbose:
@@ -376,6 +379,7 @@ class FourPhaseTrainer:
                     dt=self.cfg.dt,
                     s_state=self.s_state,
                     periodic_mask=self.periodic_mask,
+                    state_diff_fn=self.state_diff_fn,
                     l1_weight=l1_weight,
                     entropy_weight=entropy_weight,
                 )
@@ -496,7 +500,12 @@ class FourPhaseTrainer:
                     n_steps += 1
 
             z_pred = torch.stack(preds, dim=1)
-            res = topology_aware_residual(z_pred, z_traj[:, 1:, :], self.periodic_mask)
+            res = topology_aware_residual(
+                z_pred,
+                z_traj[:, 1:, :],
+                periodic_mask=self.periodic_mask,
+                state_diff_fn=self.state_diff_fn,
+            )
             scaled = res / self.s_state
             mse_sum += float((scaled * scaled).mean().item())
 

@@ -26,6 +26,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
+import yaml
+from noethers_mandate.systems import build_system
 
 from noethers_mandate.integrators.implicit_midpoint import (
     ImplicitMidpointConfig,
@@ -38,6 +40,7 @@ from noethers_mandate.models import (
 )
 from noethers_mandate.training.checkpoints import make_dataloader_seeding, seed_everything
 from noethers_mandate.training.losses import derivative_loss
+from noethers_mandate.systems import build_system
 
 # Default max resolutions used when sizing Stage C KANs to the Stage B ceiling
 _STAGE_C_MAX_RES: dict[str, tuple[str, int]] = {
@@ -55,18 +58,24 @@ def _resolve_device(device_arg: str) -> torch.device:
 
 
 def _compute_analytical_dz(z_np: np.ndarray, system: str, attrs: dict[str, Any]) -> np.ndarray:
-    """Compute exact analytical derivatives dz/dt in float64 when not stored in calib.h5."""
-    if system == "henon_heiles":
-        lam = float(attrs.get("lambda", attrs.get("lam", 1.0)))
-        x, y, px, py = z_np[..., 0], z_np[..., 1], z_np[..., 2], z_np[..., 3]
-        dx = px
-        dy = py
-        dpx = -x - 2.0 * lam * x * y
-        dpy = -y - lam * (x * x - y * y)
-        return np.stack([dx, dy, dpx, dpy], axis=-1).astype(np.float64)
-    raise KeyError(
-        f"No pre-stored derivative dataset found and no analytical fallback registered for '{system}'."
-    )
+    """Compute exact analytical derivatives dz/dt in float64 via the system registry."""
+    cfg_path = Path("configs") / f"{system}.yaml"
+    if "config_yaml" in attrs:
+        cfg = yaml.safe_load(str(attrs["config_yaml"]))
+    elif cfg_path.is_file():
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    else:
+        cfg = {"system": system, "physics": dict(attrs)}
+
+    sys_obj = build_system(cfg)
+    orig_shape = z_np.shape
+    flat = np.ascontiguousarray(z_np.reshape(-1, orig_shape[-1]), dtype=np.float64)
+    dz_flat = np.empty_like(flat)
+    chunk = 4096
+    for start in range(0, flat.shape[0], chunk):
+        end = min(start + chunk, flat.shape[0])
+        dz_flat[start:end] = sys_obj.vector_field_np(flat[start:end])
+    return dz_flat.reshape(orig_shape)
 
 
 def _load_calib_h5(
@@ -108,7 +117,8 @@ def _load_calib_h5(
         else:
             dz_np = _compute_analytical_dz(z_np, system=system, attrs=dict(fh.attrs))
 
-        stratum_ids = np.asarray(fh["stratum_ids"][:]) if "stratum_ids" in fh else None
+        stratum_key = next((k for k in ("stratum_ids", "stratum") if k in fh), None)
+        stratum_ids = np.asarray(fh[stratum_key][:]) if stratum_key is not None else None
 
         if "completed_mask" in fh:
             mask = np.asarray(fh["completed_mask"][:], dtype=bool)

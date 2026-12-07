@@ -1,16 +1,18 @@
-r"""Shared, mode-agnostic loss functions for Phases 1–4 in strict float64.
+r"""Shared, mode- and system-agnostic loss functions for Phases 1–4 in strict float64.
 
 Enforces 100% loss parity between ``HamiltonianWrapper`` (Symplectic) and
 ``UnconstrainedWrapper`` (Non-Symplectic):
 - ``derivative_loss`` (Phases 1–2): Scale-normalized derivative MSE plus
   optional L1 and Shannon entropy regularization.
 - ``rollout_loss`` (Phases 3–4): Multi-step ``ImplicitMidpointIntegrator``
-  rollout MSE with $C^\infty$-smooth periodic distance handling, plus optional
-  L1 and Shannon entropy regularization (disabled in Phase 4).
+  rollout MSE with topology-aware residuals (via ``state_diff_fn`` for box-periodic
+  or custom manifolds, or $C^\infty$-smooth chordal wrapping via ``periodic_mask``),
+  plus optional L1 and Shannon entropy regularization (disabled in Phase 4).
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -19,6 +21,7 @@ from noethers_mandate.integrators.implicit_midpoint import ImplicitMidpointInteg
 from noethers_mandate.models.wrappers import HamiltonianWrapper, UnconstrainedWrapper
 
 DynamicalModel = HamiltonianWrapper | UnconstrainedWrapper
+StateDiffFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
 
 @dataclass(frozen=True)
@@ -42,19 +45,31 @@ def topology_aware_residual(
     z_pred: torch.Tensor,
     z_target: torch.Tensor,
     periodic_mask: torch.Tensor | None = None,
+    state_diff_fn: StateDiffFn | None = None,
 ) -> torch.Tensor:
-    r"""Compute coordinate-wise residuals with $C^\infty$ wrapping on periodic angles.
+    r"""Compute manifold-aware coordinate residuals ``z_pred - z_target``.
 
-    For Euclidean coordinates (``periodic_mask[i] == False``), returns
-    ``z_pred - z_target``. For angular coordinates (``periodic_mask[i] == True``),
-    returns the smooth chordal residual ``2 * sin((z_pred - z_target) / 2)``,
-    which is $2\pi$-periodic, has no branch-cut discontinuity at $\pm\pi$, and
-    agrees with ``z_pred - z_target`` to $O(\Delta\theta^3)$ for small errors.
+    Precedence:
+    1. If ``state_diff_fn`` is provided (e.g., ``sys_obj.state_diff``), flattens
+       arbitrary leading batch/horizon dims to ``(-1, D)``, delegates to
+       ``state_diff_fn``, and reshapes back to ``z_pred.shape``. This handles
+       periodic cubic boxes (Lennard-Jones), circular angles, and Euclidean
+       spaces uniformly without hardcoding topology in the loss module.
+    2. Otherwise, falls back to ``periodic_mask``: Euclidean subtraction where
+       ``False``, and smooth chordal residual ``2 * sin((z_pred - z_target) / 2)``
+       where ``True``.
     """
     if z_pred.shape != z_target.shape:
         raise ValueError(
             f"Shape mismatch: z_pred {tuple(z_pred.shape)} vs z_target {tuple(z_target.shape)}."
         )
+
+    if state_diff_fn is not None:
+        orig_shape = z_pred.shape
+        dim = orig_shape[-1]
+        diff_2d = state_diff_fn(z_pred.reshape(-1, dim), z_target.reshape(-1, dim))
+        return diff_2d.reshape(orig_shape)
+
     diff = z_pred - z_target
     if periodic_mask is None:
         return diff
@@ -80,27 +95,13 @@ def derivative_loss(
     l1_weight: float = 0.0,
     entropy_weight: float = 0.0,
 ) -> LossOutput:
-    """Compute Phase 1–2 scale-normalized derivative MSE + optional L1/entropy penalty.
-
-    Parameters
-    ----------
-    model : HamiltonianWrapper | UnconstrainedWrapper
-        Dynamical model predicting ``dz/dt`` from raw physical states ``z``.
-    z : torch.Tensor
-        Batch of physical states ``(B, D)`` in ``torch.float64``.
-    dz_true : torch.Tensor
-        Ground-truth analytical time derivatives ``(B, D)`` in ``torch.float64``.
-    s_deriv : torch.Tensor
-        Frozen per-coordinate derivative scale ``(D,)`` in ``torch.float64``.
-    l1_weight : float, default=0.0
-        Coefficient on activation L1 regularization (``>= 0``).
-    entropy_weight : float, default=0.0
-        Coefficient on activation Shannon entropy regularization (``>= 0``).
-    """
+    """Compute Phase 1–2 scale-normalized derivative MSE + optional L1/entropy penalty."""
     if z.dtype != torch.float64 or dz_true.dtype != torch.float64:
         raise TypeError("z and dz_true must be torch.float64.")
     if z.ndim != 2 or dz_true.shape != z.shape:
-        raise ValueError(f"Expected z and dz_true of matching shape (B, D), got {tuple(z.shape)} and {tuple(dz_true.shape)}.")
+        raise ValueError(
+            f"Expected z and dz_true of matching shape (B, D), got {tuple(z.shape)} and {tuple(dz_true.shape)}."
+        )
     if l1_weight < 0.0 or entropy_weight < 0.0:
         raise ValueError("Regularization weights must be non-negative.")
 
@@ -133,32 +134,11 @@ def rollout_loss(
     dt: float,
     s_state: torch.Tensor,
     periodic_mask: torch.Tensor | None = None,
+    state_diff_fn: StateDiffFn | None = None,
     l1_weight: float = 0.0,
     entropy_weight: float = 0.0,
 ) -> LossOutput:
-    """Compute Phase 3–4 Implicit Midpoint rollout MSE + optional L1/entropy penalty.
-
-    Parameters
-    ----------
-    model : HamiltonianWrapper | UnconstrainedWrapper
-        Dynamical model passed as ``f`` to ``ImplicitMidpointIntegrator``.
-    integrator : ImplicitMidpointIntegrator
-        Implicit Midpoint solver (Tier 1 ``unrolled`` or Tier 2 ``ift``).
-    z_traj : torch.Tensor
-        Ground-truth trajectory windows of shape ``(B, H + 1, D)`` in ``torch.float64``,
-        where ``z_traj[:, 0, :]`` is the initial state and ``z_traj[:, 1:, :]`` are
-        the ``H`` target states at ``t + 1, ..., t + H``.
-    dt : float
-        Fixed integration step size (strictly positive).
-    s_state : torch.Tensor
-        Frozen per-coordinate state scale ``(D,)`` in ``torch.float64``.
-    periodic_mask : torch.Tensor | None, default=None
-        Optional 1D ``bool`` mask ``(D,)`` flagging periodic angular coordinates.
-    l1_weight : float, default=0.0
-        Coefficient on activation L1 regularization (``0.0`` in Phase 4).
-    entropy_weight : float, default=0.0
-        Coefficient on activation Shannon entropy regularization (``0.0`` in Phase 4).
-    """
+    """Compute Phase 3–4 Implicit Midpoint rollout MSE + optional L1/entropy penalty."""
     if z_traj.dtype != torch.float64:
         raise TypeError(f"z_traj must be torch.float64, got {z_traj.dtype}.")
     if z_traj.ndim != 3 or z_traj.shape[1] < 2:
@@ -183,7 +163,12 @@ def rollout_loss(
     z_pred = torch.stack(preds, dim=1)       # (B, H, D)
     z_target = z_traj[:, 1:, :]              # (B, H, D)
 
-    residual = topology_aware_residual(z_pred, z_target, periodic_mask=periodic_mask)
+    residual = topology_aware_residual(
+        z_pred,
+        z_target,
+        periodic_mask=periodic_mask,
+        state_diff_fn=state_diff_fn,
+    )
     scaled_err = residual / s_state
     data_loss = (scaled_err * scaled_err).mean()
 

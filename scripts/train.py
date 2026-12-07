@@ -34,7 +34,9 @@ from noethers_mandate.models import (
     build_model,
 )
 from noethers_mandate.systems.base import HamiltonianSystem
+from noethers_mandate.systems import HamiltonianSystem, build_system
 from noethers_mandate.systems.henon_heiles import HenonHeiles
+from noethers_mandate.systems import build_system
 from noethers_mandate.training import (
     FourPhaseTrainer,
     Phase1Config,
@@ -68,10 +70,7 @@ def resolve_device(device_arg: str) -> torch.device:
 
 def load_system(cfg: dict[str, Any]) -> HamiltonianSystem:
     """Instantiate the analytical physical universe specified by ``cfg['system']``."""
-    name = str(cfg["system"]).strip().lower()
-    if name == "henon_heiles":
-        return HenonHeiles.from_config(cfg)
-    raise ValueError(f"System '{name}' is not registered in scripts/train.py yet.")
+    return build_system(cfg)
 
 
 def load_split_trajectories(h5_path: Path) -> torch.Tensor:
@@ -458,6 +457,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         s_deriv=s_deriv,
         s_state=s_state,
         energy_fn=sys_obj.hamiltonian,
+        state_diff_fn=sys_obj.state_diff,
         device=device,
         verbose=not args.quiet,
         rebuild_model_fn=_rebuild_model,
