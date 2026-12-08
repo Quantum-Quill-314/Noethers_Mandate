@@ -531,7 +531,18 @@ class RunCheckpointManager:
             payload.get("basis_resolution"),
             rebuild_model_fn=rebuild_model_fn,
         )
-        model.load_state_dict(payload["model_state_dict"])
+        legacy_optional_keys = {
+            "normalizer.periodic_idx",
+            "normalizer.periodic_omega",
+            "normalizer.linear_idx",
+        }
+        incompat = model.load_state_dict(payload["model_state_dict"], strict=False)
+        bad_missing = set(incompat.missing_keys) - legacy_optional_keys
+        if bad_missing or incompat.unexpected_keys:
+            raise RuntimeError(
+                f"Checkpoint state_dict mismatch in {filename}: "
+                f"missing={sorted(bad_missing)}, unexpected={sorted(incompat.unexpected_keys)}."
+            )
 
         if "pruning_masks" in payload:
             _get_engine(model).load_pruning_masks(payload["pruning_masks"])
@@ -551,7 +562,18 @@ class RunCheckpointManager:
         payload: dict[str, Any] = torch.load(target, map_location=map_location, weights_only=False)
 
         self._sync_basis_resolution(model, payload.get("basis_resolution"))
-        model.load_state_dict(payload["model_state_dict"])
+        legacy_optional_keys = {
+            "normalizer.periodic_idx",
+            "normalizer.periodic_omega",
+            "normalizer.linear_idx",
+        }
+        incompat = model.load_state_dict(payload["model_state_dict"], strict=False)
+        bad_missing = set(incompat.missing_keys) - legacy_optional_keys
+        if bad_missing or incompat.unexpected_keys:
+            raise RuntimeError(
+                f"Checkpoint state_dict mismatch in {RESUME_CKPT_NAME}: "
+                f"missing={sorted(bad_missing)}, unexpected={sorted(incompat.unexpected_keys)}."
+            )
         if "pruning_masks" in payload:
             _get_engine(model).load_pruning_masks(payload["pruning_masks"])
 
