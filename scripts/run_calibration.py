@@ -56,6 +56,13 @@ def _resolve_device(device_arg: str) -> torch.device:
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(device_arg)
 
+def _resolve_periodic_periods(system: str) -> tuple[float | None, ...] | None:
+    cfg_path = Path("configs") / f"{system}.yaml"
+    if not cfg_path.is_file():
+        return None
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    return build_system(cfg).periodic_periods
+
 
 def _compute_analytical_dz(z_np: np.ndarray, system: str, attrs: dict[str, Any]) -> np.ndarray:
     """Compute exact analytical derivatives dz/dt in float64 via the system registry."""
@@ -285,15 +292,21 @@ def _solve_kan_width_for_ceiling(
     depth: int,
     in_dim: int,
     param_ceiling: int,
+    periodic_periods: tuple[float | None, ...] | None = None,
 ) -> tuple[list[int], int, int]:
-    """Find largest uniform hidden width ``W`` with ``alloc_params <= param_ceiling`` at ``max_res``."""
     res_key, max_res = _STAGE_C_MAX_RES[arch]
     best_w = 1
     best_params = 0
 
     for w in range(2, 257):
         cfg = {"hidden_dims": [w] * depth, res_key: max_res}
-        m = build_model(arch, "symplectic", in_dim=in_dim, config=cfg)
+        m = build_model(
+            arch,
+            "symplectic",
+            in_dim=in_dim,
+            config=cfg,
+            periodic_periods=periodic_periods,
+        )
         n_params = m.engine.count_allocated_params()
         if n_params <= param_ceiling:
             best_w = w
@@ -370,6 +383,7 @@ def run_stage_b(args: argparse.Namespace) -> None:
         Path(args.calib_h5), seed=args.seed, system=args.system, stride=stride
     )
     in_dim = z_tr.shape[1]
+    periodic_periods = _resolve_periodic_periods(args.system)
 
     if args.subset:
         grid = [tuple(int(x) for x in tok.split("x")) for tok in args.subset.split(",")]
@@ -394,6 +408,7 @@ def run_stage_b(args: argparse.Namespace) -> None:
             config={"hidden_dim": width, "num_hidden_layers": depth},
             mean=mean,
             scale=scale,
+            periodic_periods=periodic_periods,
         )
         n_params = model.engine.count_allocated_params()
         tag = f"MLP {depth}x{width}"
@@ -447,6 +462,7 @@ def run_stage_c(args: argparse.Namespace) -> None:
         Path(args.calib_h5), seed=args.seed, system=args.system, stride=stride
     )
     in_dim = z_tr.shape[1]
+    periodic_periods = _resolve_periodic_periods(args.system)
 
     if args.subset:
         jobs = [(tok.split(":")[0], int(tok.split(":")[1])) for tok in args.subset.split(",")]
@@ -476,7 +492,7 @@ def run_stage_c(args: argparse.Namespace) -> None:
     )
     for idx, (arch, depth) in enumerate(jobs, start=1):
         hidden_dims, max_res, n_params = _solve_kan_width_for_ceiling(
-            arch, depth, in_dim, args.param_ceiling
+            arch, depth, in_dim, args.param_ceiling, periodic_periods=periodic_periods
         )
         res_key, _ = _STAGE_C_MAX_RES[arch]
         seed_everything(args.seed)
@@ -487,6 +503,7 @@ def run_stage_c(args: argparse.Namespace) -> None:
             config={"hidden_dims": hidden_dims, res_key: max_res},
             mean=mean,
             scale=scale,
+            periodic_periods=periodic_periods
         )
         tag = f"{arch} d={depth}"
         print(

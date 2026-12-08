@@ -8,7 +8,7 @@ inheriting zero-copy NumPy adapters for offline ``GLRK4`` dataset synthesis.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Callable
 from types import MappingProxyType
 from typing import Any
 
@@ -73,6 +73,11 @@ class HamiltonianSystem(ABC):
         return self._coord_names
 
     @property
+    def periodic_periods(self) -> tuple[float | None, ...] | None:
+        """Optional per-coordinate periodic box lengths (``None`` for pure Euclidean systems)."""
+        return None
+
+    @property
     def params(self) -> Mapping[str, Any]:
         """Read-only view of the locked physical constants from YAML."""
         return self._params
@@ -98,6 +103,30 @@ class HamiltonianSystem(ABC):
         if z.ndim != 2 or z.shape[1] != self._dim:
             raise ValueError(
                 f"Expected state tensor of shape (B, {self._dim}), got {tuple(z.shape)}."
+            )
+
+    def _validate_trajectory(self, z_traj: torch.Tensor) -> None:
+        """Enforce strict ``float64``, non-MPS device, and ``(B, T, D)`` trajectory shape.
+
+        Parameters
+        ----------
+        z_traj : torch.Tensor
+            Phase-space trajectory tensor of shape ``(B, T, D)`` in ``torch.float64``.
+        """
+        if not isinstance(z_traj, torch.Tensor):
+            raise TypeError(f"Expected torch.Tensor, got {type(z_traj).__name__}.")
+        if z_traj.dtype != torch.float64:
+            raise TypeError(
+                f"Strict float64 mandate violated: expected torch.float64, got {z_traj.dtype}."
+            )
+        if z_traj.device.type == "mps":
+            raise RuntimeError(
+                "Apple Silicon MPS does not support float64 and is strictly banned."
+            )
+        if z_traj.ndim != 3 or z_traj.shape[2] != self._dim:
+            raise ValueError(
+                f"Expected trajectory tensor of shape (B, T, {self._dim}), "
+                f"got {tuple(z_traj.shape)}."
             )
 
     def symplectic_matrix(
@@ -254,6 +283,80 @@ class HamiltonianSystem(ABC):
         """
         self._validate_state(z)
         return {}
+
+    def compute_observables(
+        self,
+        z_pred: torch.Tensor,
+        z_gt: torch.Tensor,
+        valid_steps: torch.Tensor | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Compute system-specific Metric 6 observables (Poincaré sections, g(r), etc.).
+
+        Defaults to an empty payload. Overridden by 4D systems (Poincaré crossings)
+        and 60D Lennard-Jones (radial distribution function ``g(r)``).
+
+        Parameters
+        ----------
+        z_pred : torch.Tensor
+            Predicted rollout trajectories of shape ``(B, T, D)`` in ``torch.float64``.
+        z_gt : torch.Tensor
+            Ground-truth reference trajectories of shape ``(B, T, D)`` in ``torch.float64``.
+        valid_steps : torch.Tensor | None, optional
+            Per-trajectory valid pre-blowup length ``(B,)`` in ``torch.int64``.
+            If ``None``, all ``T`` steps are treated as valid.
+
+        Returns
+        -------
+        dict[str, dict[str, Any]]
+            Structured payload ``{"scalars": {...}, "arrays": {...}}`` routed
+            automatically into ``eval_summary.json`` and ``eval_series.h5``.
+        """
+        self._validate_trajectory(z_pred)
+        self._validate_trajectory(z_gt)
+        if z_pred.shape != z_gt.shape:
+            raise ValueError(
+                f"Shape mismatch in compute_observables: "
+                f"{tuple(z_pred.shape)} vs {tuple(z_gt.shape)}."
+            )
+        if valid_steps is not None:
+            if valid_steps.ndim != 1 or valid_steps.shape[0] != z_pred.shape[0]:
+                raise ValueError(
+                    f"Expected valid_steps of shape ({z_pred.shape[0]},), "
+                    f"got {tuple(valid_steps.shape)}."
+                )
+        return {"scalars": {}, "arrays": {}}
+
+    def evaluate_boundary_instability(
+        self,
+        vector_field_fn: Callable[[torch.Tensor], torch.Tensor],
+        device: torch.device | str = "cpu",
+    ) -> dict[str, dict[str, Any]]:
+        """Compute Metric 9 mechanistic boundary instability diagnostics.
+
+        Defaults to an empty payload. Overridden strictly by Smoothed Bunimovich
+        Stadium to evaluate spurious interior force magnitude (``epsilon_interior``)
+        and the signed normal force profile vs. wall distance.
+
+        Parameters
+        ----------
+        vector_field_fn : Callable[[torch.Tensor], torch.Tensor]
+            Callable mapping physical states ``(B, D)`` to ``(dq/dt, dp/dt)``
+            in ``torch.float64`` (accepts any trained model or analytical Oracle).
+        device : torch.device | str, optional
+            Target evaluation device, by default ``"cpu"``.
+
+        Returns
+        -------
+        dict[str, dict[str, Any]]
+            Structured payload ``{"scalars": {...}, "arrays": {...}}`` routed
+            automatically into ``eval_summary.json`` and ``eval_series.h5``.
+        """
+        dev = torch.device(device)
+        if dev.type == "mps":
+            raise RuntimeError(
+                "Apple Silicon MPS does not support float64 and is strictly banned."
+            )
+        return {"scalars": {}, "arrays": {}}
 
     def _to_torch_cpu(self, z_np: np.ndarray) -> torch.Tensor:
         """Validate a ``float64`` NumPy array and wrap it as a zero-copy CPU tensor."""

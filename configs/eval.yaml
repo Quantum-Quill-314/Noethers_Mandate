@@ -1,0 +1,37 @@
+# ==============================================================================
+# The Noether Mandate — Universe-Agnostic Final Evaluation Config (Grand Autopsy)
+# Status: FROZEN (Applies identically across all 5 physical universes, 4D to 60D)
+# ==============================================================================
+
+status: "frozen"
+
+seeds:
+  eval_seed: 69                            # Master seed for LHS Sliced Wasserstein projections
+  bootstrap_seed: 420                      # Seed for within-stratum paired trajectory CIs
+  bootstrap_resamples: 1000                # Paired bootstrap draws for 95% CI estimation
+
+rollout:
+  eval_chunk_size: 30                      # Trajectories rolled out in parallel (180 / 30 = 6 clean batches; A4000-safe in 60D)
+  overflow_bound: 1.0e5                    # Standardized coordinate ceiling; freezes runaway orbits into diverged_mask
+  run_half_step_check: true                # Offline dt/2 rollout on phase3_best.pt only (Metric 3 discretization check)
+
+residuals:
+  residual_samples_per_traj: 250           # Evenly spaced timestamps/orbit for Poisson (R_H) & Noether momentum (R_Lz, ||dP/dt||)
+
+predictability:
+  tau: 0.1                                 # Primary headline threshold on dimension-normalized RMS error e(t) (SoT Metric 5)
+  tau_sensitivity: [0.01, 0.07, 0.1, 0.25, 0.5]  # Zero-cost sensitivity sweep logged alongside primary t_div
+
+wasserstein:
+  method: "sliced_wasserstein"             # Unified 1D Sliced Wasserstein across 4D, 6D, and 60D
+  projection_sampling: "lhs"               # LHS in (0,1)^D -> inverse normal CDF -> L2-normalized onto S^(D-1)
+  num_projections: 1000                    # Number of unit projection directions per evaluation
+  max_samples: 20000                       # Uniformly strided states across all 180 orbits (~111 states/orbit)
+
+latency:
+  batch_size: 30                           # Locked to eval_chunk_size for hardware-consistent A4000 timing (Metric 7)
+  warmup_steps: 20                         # Unmeasured warm-up Implicit Midpoint steps before CUDA timer starts
+  timed_steps: 100                         # Synchronized timed t -> t+1 steps for mean +/- std ms/step
+
+symplectic:
+  samples_per_traj: 250                    # Evenly spaced timestamps/orbit for discrete Jacobian DPhi & epsilon_rel (Metric 8)

@@ -341,6 +341,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         config=model_kwargs,
         mean=mean_z,
         scale=s_state,
+        periodic_periods=sys_obj.periodic_periods,
     )
 
     ckpt_mgr = RunCheckpointManager(
@@ -447,6 +448,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             config=rebuilt_kwargs,
             mean=mean_z,
             scale=s_state,
+            periodic_periods=sys_obj.periodic_periods,
         ).to(device=device, dtype=torch.float64)
 
     trainer = FourPhaseTrainer(

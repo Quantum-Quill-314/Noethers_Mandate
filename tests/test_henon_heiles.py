@@ -180,3 +180,84 @@ def test_numpy_adapters_and_autograd_hygiene() -> None:
     f_out = sys.vector_field(z_req)
     (grad_f,) = torch.autograd.grad(f_out.pow(2).sum(), z_req, create_graph=True)
     assert grad_f.shape == z_req.shape and torch.isfinite(grad_f).all()
+
+def test_poincare_exact_interpolation_and_direction_filter() -> None:
+    """Verify exact x=0 interpolation and strict px > 0 upward-crossing filtering."""
+    sys = HenonHeiles()
+
+    # Traj 0: crosses x=0 at alpha=0.5 with px=1.0 > 0 -> exact (y, py) = (0.4, 0.0)
+    # Traj 1: crosses x=0 upward in x, but px=-1.0 < 0 -> must be rejected
+    # Traj 2: crosses x=0 downward (x: +1 -> -1) with px=1.0 > 0 -> must be rejected
+    z_traj = torch.tensor(
+        [
+            [[-1.0, 0.2, 1.0, -0.4], [1.0, 0.6, 1.0, 0.4]],
+            [[-1.0, 0.2, -1.0, 0.0], [1.0, 0.6, -1.0, 0.0]],
+            [[1.0, 0.2, 1.0, 0.0], [-1.0, 0.6, 1.0, 0.0]],
+        ],
+        dtype=torch.float64,
+    )
+
+    out = sys.compute_observables(z_pred=z_traj, z_gt=z_traj)
+    pts = out["arrays"]["poincare_pred"]
+    ids = out["arrays"]["poincare_pred_traj_ids"]
+
+    assert out["scalars"]["poincare_pred_crossings"] == 1
+    assert out["scalars"]["poincare_gt_crossings"] == 1
+    assert out["scalars"]["poincare_crossing_ratio"] == pytest.approx(1.0)
+    assert pts.shape == (1, 2)
+    assert ids.tolist() == [0]
+    assert torch.allclose(pts[0], torch.tensor([0.4, 0.0], dtype=torch.float64), atol=1e-14)
+
+
+def test_poincare_respects_valid_steps_quarantine() -> None:
+    """Crossings occurring at or after valid_steps (post-blowup) must be ignored."""
+    sys = HenonHeiles()
+
+    # Single trajectory crossing x=0 twice: between t=0->1 and between t=3->4
+    z_traj = torch.tensor(
+        [
+            [
+                [-1.0, 0.1, 1.0, 0.2],  # t=0
+                [1.0, 0.3, 1.0, 0.4],   # t=1 (crossing 1: y=0.2, py=0.3)
+                [0.5, 0.5, -1.0, 0.0],  # t=2
+                [-1.0, 0.7, 1.0, 0.6],  # t=3
+                [1.0, 0.9, 1.0, 0.8],   # t=4 (crossing 2: y=0.8, py=0.7)
+            ]
+        ],
+        dtype=torch.float64,
+    )
+
+    # Cut off valid_steps at 3 -> only t=0, 1, 2 are valid (crossing 1 kept, crossing 2 dropped)
+    valid_steps = torch.tensor([3], dtype=torch.int64)
+    out = sys.compute_observables(z_pred=z_traj, z_gt=z_traj, valid_steps=valid_steps)
+
+    assert out["scalars"]["poincare_gt_crossings"] == 2
+    assert out["scalars"]["poincare_pred_crossings"] == 1
+    assert out["scalars"]["poincare_crossing_ratio"] == pytest.approx(0.5)
+    assert torch.allclose(
+        out["arrays"]["poincare_pred"][0],
+        torch.tensor([0.2, 0.3], dtype=torch.float64),
+        atol=1e-14,
+    )
+
+
+def test_compute_observables_guardrails() -> None:
+    """Enforce strict float64 dtype, 3D shape, and valid_steps length contracts."""
+    sys = HenonHeiles()
+    z_ok = torch.zeros((2, 4, 4), dtype=torch.float64)
+
+    with pytest.raises(TypeError, match="float64"):
+        sys.compute_observables(z_ok.to(torch.float32), z_ok)
+
+    with pytest.raises(ValueError, match="shape"):
+        sys.compute_observables(torch.zeros((2, 4), dtype=torch.float64), z_ok)
+
+    with pytest.raises(ValueError, match="valid_steps"):
+        sys.compute_observables(z_ok, z_ok, valid_steps=torch.tensor([4], dtype=torch.int64))
+
+
+def test_boundary_instability_default_noop() -> None:
+    """Hénon-Heiles inherits the empty default Metric 9 hook."""
+    sys = HenonHeiles()
+    res = sys.evaluate_boundary_instability(sys.vector_field)
+    assert res == {"scalars": {}, "arrays": {}}

@@ -22,27 +22,26 @@ from noethers_mandate.models.base import BaseNeuralEngine
 
 
 class CanonicalNormalizer(nn.Module):
-    """Fixed linear coordinate normalizer living strictly inside ``forward()``.
+    """Fixed coordinate normalizer with optional smooth torus embedding ``(cos, sin)``.
 
-    Parameters
-    ----------
-    dim : int
-        Phase-space dimension ``D``.
-    mean : torch.Tensor | None, default=None
-        Per-coordinate mean of shape ``(D,)`` in ``torch.float64``. Defaults to zeros.
-    scale : torch.Tensor | None, default=None
-        Strictly positive per-coordinate scale of shape ``(D,)`` in ``torch.float64``.
-        Defaults to ones.
+    For Euclidean systems (``periodic_periods=None``), computes ``(z - mean) / scale``
+    identically to standard linear standardization (``out_dim == dim``).
+    For periodic coordinates with period ``L_i``, maps ``q_i -> (cos(2*pi*q_i/L_i), sin(2*pi*q_i/L_i))``
+    and standardizes remaining linear coordinates (``out_dim = n_linear + 2 * n_periodic``).
     """
 
     mean: torch.Tensor
     scale: torch.Tensor
+    periodic_idx: torch.Tensor
+    periodic_omega: torch.Tensor
+    linear_idx: torch.Tensor
 
     def __init__(
         self,
         dim: int,
         mean: torch.Tensor | None = None,
         scale: torch.Tensor | None = None,
+        periodic_periods: tuple[float | None, ...] | None = None,
     ) -> None:
         super().__init__()
         if not isinstance(dim, int) or dim < 1:
@@ -68,23 +67,66 @@ class CanonicalNormalizer(nn.Module):
                 or not bool(torch.isfinite(scale_t).all())
                 or bool((scale_t <= 0.0).any())
             ):
-                raise ValueError(
-                    f"scale must be strictly positive and finite with shape ({dim},)."
-                )
+                raise ValueError(f"scale must be strictly positive and finite with shape ({dim},).")
 
         self.dim: int = dim
         self.register_buffer("mean", mean_t)
         self.register_buffer("scale", scale_t)
 
-    def forward(self, z: torch.Tensor) -> torch.Tensor:
-        """Standardize raw physical coordinates ``(B, D)`` in ``torch.float64``."""
-        return (z - self.mean) / self.scale
+        if periodic_periods is None:
+            periods_tuple: tuple[float | None, ...] | None = None
+            p_idx: list[int] = []
+            p_omega: list[float] = []
+            l_idx: list[int] = list(range(dim))
+        else:
+            if len(periodic_periods) != dim:
+                raise ValueError(
+                    f"periodic_periods must have length {dim}, got {len(periodic_periods)}."
+                )
+            periods_tuple = tuple(None if p is None else float(p) for p in periodic_periods)
+            p_idx, p_omega, l_idx = [], [], []
+            for i, p in enumerate(periods_tuple):
+                if p is None:
+                    l_idx.append(i)
+                else:
+                    if not torch.isfinite(torch.tensor(p, dtype=torch.float64)) or p <= 0.0:
+                        raise ValueError(f"Period at index {i} must be finite and > 0, got {p}.")
+                    p_idx.append(i)
+                    p_omega.append(2.0 * torch.pi / p)
+            if not p_idx:
+                periods_tuple = None
 
-    def export_stats(self) -> dict[str, list[float]]:
+        self.periodic_periods: tuple[float | None, ...] | None = periods_tuple
+        self.has_periodic: bool = len(p_idx) > 0
+        self.out_dim: int = len(l_idx) + 2 * len(p_idx)
+
+        self.register_buffer("periodic_idx", torch.tensor(p_idx, dtype=torch.long))
+        self.register_buffer("periodic_omega", torch.tensor(p_omega, dtype=torch.float64))
+        self.register_buffer("linear_idx", torch.tensor(l_idx, dtype=torch.long))
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        """Transform raw physical coordinates ``(B, dim)`` into engine inputs ``(B, out_dim)``."""
+        if not self.has_periodic:
+            return (z - self.mean) / self.scale
+
+        angles = z.index_select(1, self.periodic_idx) * self.periodic_omega.unsqueeze(0)
+        parts = [torch.cos(angles), torch.sin(angles)]
+        if self.linear_idx.numel() > 0:
+            lin_z = z.index_select(1, self.linear_idx)
+            lin_mean = self.mean.index_select(0, self.linear_idx)
+            lin_scale = self.scale.index_select(0, self.linear_idx)
+            parts.append((lin_z - lin_mean) / lin_scale)
+        return torch.cat(parts, dim=1)
+
+    def export_stats(self) -> dict[str, Any]:
         """Return JSON-serializable normalization constants for ``meta.json``."""
         return {
             "mean": self.mean.detach().cpu().tolist(),
             "scale": self.scale.detach().cpu().tolist(),
+            "periodic_periods": (
+                None if self.periodic_periods is None else list(self.periodic_periods)
+            ),
+            "out_dim": self.out_dim,
         }
 
 
@@ -98,13 +140,29 @@ class _BaseDynamicalWrapper(nn.Module):
         engine: BaseNeuralEngine,
         mean: torch.Tensor | None = None,
         scale: torch.Tensor | None = None,
+        state_dim: int | None = None,
+        periodic_periods: tuple[float | None, ...] | None = None,
     ) -> None:
         super().__init__()
         if not isinstance(engine, BaseNeuralEngine):
             raise TypeError(f"engine must inherit from BaseNeuralEngine, got {type(engine)}.")
         self.engine: BaseNeuralEngine = engine
-        self.dim: int = engine.in_dim
-        self.normalizer = CanonicalNormalizer(dim=self.dim, mean=mean, scale=scale)
+        self.dim: int = (
+            int(state_dim)
+            if state_dim is not None
+            else (len(periodic_periods) if periodic_periods is not None else engine.in_dim)
+        )
+        self.normalizer = CanonicalNormalizer(
+            dim=self.dim,
+            mean=mean,
+            scale=scale,
+            periodic_periods=periodic_periods,
+        )
+        if engine.in_dim != self.normalizer.out_dim:
+            raise ValueError(
+                f"Engine in_dim ({engine.in_dim}) must match normalizer out_dim "
+                f"({self.normalizer.out_dim})."
+            )
 
     def _validate_state(self, z: torch.Tensor) -> None:
         if not isinstance(z, torch.Tensor) or z.dtype != torch.float64:
@@ -178,8 +236,16 @@ class HamiltonianWrapper(_BaseDynamicalWrapper):
         engine: BaseNeuralEngine,
         mean: torch.Tensor | None = None,
         scale: torch.Tensor | None = None,
+        state_dim: int | None = None,
+        periodic_periods: tuple[float | None, ...] | None = None,
     ) -> None:
-        super().__init__(engine=engine, mean=mean, scale=scale)
+        super().__init__(
+            engine=engine,
+            mean=mean,
+            scale=scale,
+            state_dim=state_dim,
+            periodic_periods=periodic_periods,
+        )
         if self.dim % 2 != 0:
             raise ValueError(f"Hamiltonian phase space must be even-dimensional, got D={self.dim}.")
         if engine.out_dim != 1:
@@ -239,12 +305,20 @@ class UnconstrainedWrapper(_BaseDynamicalWrapper):
         engine: BaseNeuralEngine,
         mean: torch.Tensor | None = None,
         scale: torch.Tensor | None = None,
+        state_dim: int | None = None,
+        periodic_periods: tuple[float | None, ...] | None = None,
     ) -> None:
-        super().__init__(engine=engine, mean=mean, scale=scale)
-        if engine.out_dim != engine.in_dim:
+        super().__init__(
+            engine=engine,
+            mean=mean,
+            scale=scale,
+            state_dim=state_dim,
+            periodic_periods=periodic_periods,
+        )
+        if engine.out_dim != self.dim:
             raise ValueError(
-                f"UnconstrainedWrapper requires engine.out_dim == engine.in_dim "
-                f"({engine.in_dim}), got {engine.out_dim}."
+                f"UnconstrainedWrapper requires engine.out_dim == state_dim "
+                f"({self.dim}), got {engine.out_dim}."
             )
 
     def forward_with_reg(

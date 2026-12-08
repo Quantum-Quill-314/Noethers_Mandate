@@ -165,6 +165,11 @@ class LennardJones(HamiltonianSystem):
     def r_sep(self) -> float:
         return self._r_sep
 
+    @property
+    def periodic_periods(self) -> tuple[float | None, ...]:
+        """Periodic cubic box length ``L_box`` on all 3N positions; ``None`` on 3N momenta."""
+        return (self._l_box,) * self._dof + (None,) * self._dof
+
     def _split_qp(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Reshape ``(B, 6N)`` into positions ``(B, N, 3)`` and momenta ``(B, N, 3)``."""
         batch = z.shape[0]

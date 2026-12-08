@@ -39,31 +39,9 @@ def build_model(
     config: dict[str, Any],
     mean: torch.Tensor | None = None,
     scale: torch.Tensor | None = None,
+    periodic_periods: tuple[float | None, ...] | None = None,
 ) -> HamiltonianWrapper | UnconstrainedWrapper:
-    """Instantiate any (architecture, mode) pair wrapped with canonical normalization.
-
-    Parameters
-    ----------
-    arch : str
-        One of ``"mlp"``, ``"bspline_kan"``, ``"cheb_kan"``, ``"fourier_kan"``, ``"wav_kan"``.
-    mode : str
-        Either ``"symplectic"`` (``HamiltonianWrapper``, ``out_dim=1``) or
-        ``"nonsymplectic"`` (``UnconstrainedWrapper``, ``out_dim=in_dim``).
-    in_dim : int
-        Phase-space dimension ``D``.
-    config : dict[str, Any]
-        Architecture-specific keyword arguments (e.g., ``hidden_dim`` / ``num_hidden_layers``
-        for MLP, or ``hidden_dims`` / basis parameters for KANs).
-    mean : torch.Tensor | None, default=None
-        Frozen training-set coordinate mean ``(D,)`` in ``torch.float64``.
-    scale : torch.Tensor | None, default=None
-        Frozen training-set coordinate scale ``(D,)`` in ``torch.float64``.
-
-    Returns
-    -------
-    model : HamiltonianWrapper | UnconstrainedWrapper
-        Fully initialized ``float64`` dynamical model.
-    """
+    """Instantiate any (architecture, mode) pair wrapped with canonical normalization."""
     arch_key = arch.lower().strip()
     mode_key = mode.lower().strip()
 
@@ -74,13 +52,34 @@ def build_model(
     if mode_key not in VALID_MODES:
         raise ValueError(f"Unknown mode '{mode}'. Expected one of {VALID_MODES}.")
 
+    if periodic_periods is not None and any(p is not None for p in periodic_periods):
+        if len(periodic_periods) != in_dim:
+            raise ValueError(
+                f"periodic_periods length ({len(periodic_periods)}) must match in_dim ({in_dim})."
+            )
+        engine_in_dim = sum(2 if p is not None else 1 for p in periodic_periods)
+    else:
+        engine_in_dim = in_dim
+
     out_dim = 1 if mode_key == "symplectic" else in_dim
     engine_cls = _ENGINE_REGISTRY[arch_key]
-    engine = engine_cls(in_dim=in_dim, out_dim=out_dim, **config)
+    engine = engine_cls(in_dim=engine_in_dim, out_dim=out_dim, **config)
 
     if mode_key == "symplectic":
-        return HamiltonianWrapper(engine=engine, mean=mean, scale=scale)
-    return UnconstrainedWrapper(engine=engine, mean=mean, scale=scale)
+        return HamiltonianWrapper(
+            engine=engine,
+            mean=mean,
+            scale=scale,
+            state_dim=in_dim,
+            periodic_periods=periodic_periods,
+        )
+    return UnconstrainedWrapper(
+        engine=engine,
+        mean=mean,
+        scale=scale,
+        state_dim=in_dim,
+        periodic_periods=periodic_periods,
+    )
 
 
 __all__ = [

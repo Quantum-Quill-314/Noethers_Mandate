@@ -198,3 +198,93 @@ class HenonHeiles(HamiltonianSystem):
         below_escape = self.hamiltonian(z) < (self._e_crit - eps)
         finite = torch.isfinite(z).all(dim=1)
         return finite & in_triangle & below_escape
+
+    @staticmethod
+    def _extract_poincare_crossings(
+        z_traj: torch.Tensor,
+        valid_steps: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Extract interpolated ``(y, py)`` crossings on the ``x = 0, px > 0`` section.
+
+        Parameters
+        ----------
+        z_traj : torch.Tensor
+            Trajectories of shape ``(B, T, 4)`` in ``torch.float64`` ordered as
+            ``[x, y, px, py]``.
+        valid_steps : torch.Tensor | None, optional
+            Per-trajectory valid pre-blowup length ``(B,)`` in ``torch.int64``.
+
+        Returns
+        -------
+        crossings : torch.Tensor
+            Interpolated ``(y, py)`` coordinates of shape ``(N_cross, 2)`` in ``torch.float64``.
+        traj_ids : torch.Tensor
+            Originating trajectory indices of shape ``(N_cross,)`` in ``torch.int64``.
+        """
+        batch, t_len, _ = z_traj.shape
+        device = z_traj.device
+        if t_len < 2:
+            return (
+                torch.empty((0, 2), dtype=torch.float64, device=device),
+                torch.empty((0,), dtype=torch.int64, device=device),
+            )
+
+        x0 = z_traj[:, :-1, 0]
+        x1 = z_traj[:, 1:, 0]
+        # Upward crossing of x = 0 plane
+        crossed = (x0 <= 0.0) & (x1 > 0.0)
+
+        if valid_steps is not None:
+            v_steps = valid_steps.to(device=device, dtype=torch.int64)
+            step_idx = torch.arange(1, t_len, device=device).unsqueeze(0)  # (1, T - 1)
+            crossed = crossed & (step_idx < v_steps.unsqueeze(1))
+
+        b_idx, t_idx = torch.nonzero(crossed, as_tuple=True)
+        if b_idx.numel() == 0:
+            return (
+                torch.empty((0, 2), dtype=torch.float64, device=device),
+                torch.empty((0,), dtype=torch.int64, device=device),
+            )
+
+        z0 = z_traj[b_idx, t_idx]      # (N, 4)
+        z1 = z_traj[b_idx, t_idx + 1]  # (N, 4)
+        alpha = (-z0[:, 0] / (z1[:, 0] - z0[:, 0])).unsqueeze(-1)
+        z_cross = z0 + alpha * (z1 - z0)
+
+        # Enforce positive normal momentum px > 0 at the exact interpolated crossing
+        pos_px = z_cross[:, 2] > 0.0
+        z_cross = z_cross[pos_px]
+        b_idx = b_idx[pos_px]
+
+        y_py = torch.stack((z_cross[:, 1], z_cross[:, 3]), dim=1)
+        return y_py, b_idx
+
+    def compute_observables(
+        self,
+        z_pred: torch.Tensor,
+        z_gt: torch.Tensor,
+        valid_steps: torch.Tensor | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Extract Metric 6 Poincaré section crossings (``x = 0, px > 0``)."""
+        super().compute_observables(z_pred, z_gt, valid_steps=valid_steps)
+        with torch.no_grad():
+            pred_pts, pred_ids = self._extract_poincare_crossings(
+                z_pred, valid_steps=valid_steps
+            )
+            gt_pts, gt_ids = self._extract_poincare_crossings(z_gt, valid_steps=None)
+
+        n_pred = int(pred_pts.shape[0])
+        n_gt = int(gt_pts.shape[0])
+        return {
+            "scalars": {
+                "poincare_pred_crossings": n_pred,
+                "poincare_gt_crossings": n_gt,
+                "poincare_crossing_ratio": float(n_pred) / float(max(n_gt, 1)),
+            },
+            "arrays": {
+                "poincare_pred": pred_pts.detach().cpu(),
+                "poincare_pred_traj_ids": pred_ids.detach().cpu(),
+                "poincare_gt": gt_pts.detach().cpu(),
+                "poincare_gt_traj_ids": gt_ids.detach().cpu(),
+            },
+        }
