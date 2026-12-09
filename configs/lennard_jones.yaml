@@ -40,3 +40,26 @@ horizon:
   characteristic_lyapunov_time: 0.5934   # Locked in Gate 5 (L_box = 6.0, median chaotic FTLE = 1.68526)
   T_eval: 4.154                          # Locked at 7 * T_lambda (within SoT 5-10 T_lambda window)
   eval_steps: 16614                      # floor(T_eval / dt) (~10.2 GB total float64 HDF5)
+
+calibration:
+  param_ceiling: 89345
+  mlp:
+    num_hidden_layers: 2
+    hidden_dim: 256
+  kan:
+    bspline_kan:
+      hidden_dims: [46, 46]
+      grid_size: 10
+      resolution_schedule: [5, 8, 10]
+    cheb_kan:
+      hidden_dims: [51, 51, 51]
+      degree: 8
+      resolution_schedule: [4, 6, 8]
+    fourier_kan:
+      hidden_dims: [34, 34, 34]
+      harmonics: 8
+      resolution_schedule: [4, 6, 8]
+    wav_kan:
+      hidden_dims: [26, 26, 26]
+      num_wavelets: 8
+      resolution_schedule: [4, 6, 8]
