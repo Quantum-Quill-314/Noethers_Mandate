@@ -87,20 +87,29 @@ def compute_energy_metrics(
     has_learned_h = model is not None and callable(getattr(model, "hamiltonian", None))
     e_learned = torch.empty((n_traj, t_len), dtype=torch.float64) if has_learned_h else None
 
+    eval_batch = 4096
     with torch.no_grad():
         for start in range(0, n_traj, chunk_size):
             end = min(start + chunk_size, n_traj)
             b = end - start
-            z_chunk = z_pred[start:end].to(device=dev, dtype=torch.float64)
-            flat = z_chunk.reshape(b * t_len, dim)
+            z_chunk = z_pred[start:end]
+            e_scale[start:end] = system.energy_scale(
+                z_chunk[:, 0, :].to(device=dev, dtype=torch.float64)
+            ).cpu()
 
-            h_t = system.hamiltonian(flat).reshape(b, t_len)
-            e_true[start:end] = h_t.cpu()
-            e_scale[start:end] = system.energy_scale(z_chunk[:, 0, :]).cpu()
+            flat_cpu = z_chunk.reshape(b * t_len, dim)
+            h_t_chunks: list[torch.Tensor] = []
+            h_th_chunks: list[torch.Tensor] = []
+            for p0 in range(0, flat_cpu.shape[0], eval_batch):
+                p1 = min(p0 + eval_batch, flat_cpu.shape[0])
+                zb = flat_cpu[p0:p1].to(device=dev, dtype=torch.float64)
+                h_t_chunks.append(system.hamiltonian(zb).cpu())
+                if e_learned is not None:
+                    h_th_chunks.append(model.hamiltonian(zb).cpu())
 
+            e_true[start:end] = torch.cat(h_t_chunks, dim=0).reshape(b, t_len)
             if e_learned is not None:
-                h_th = model.hamiltonian(flat).reshape(b, t_len)
-                e_learned[start:end] = h_th.cpu()
+                e_learned[start:end] = torch.cat(h_th_chunks, dim=0).reshape(b, t_len)
 
     signed_true = (e_true - e_true[:, :1]) / e_scale[:, None]
     abs_true = signed_true.abs()
@@ -146,7 +155,7 @@ def compute_conservation_residuals(
     r_p_list: list[torch.Tensor] = []
     r_lz_list: list[torch.Tensor] = []
 
-    batch_pts = max(chunk_size * n_samp, 256)
+    batch_pts = 1024
     for start in range(0, z_sub.shape[0], batch_pts):
         end = min(start + batch_pts, z_sub.shape[0])
         zb = z_sub[start:end].to(device=dev, dtype=torch.float64).detach().requires_grad_(True)
@@ -483,7 +492,7 @@ def compute_symplectic_defect(
             continue
 
         pts = z_grid[b_idx, s_idx]  # (M, dim)
-        sub_batch = max(chunk_size * 4, 64)
+        sub_batch = 16
 
         raw_vals: list[torch.Tensor] = []
         for p0 in range(0, pts.shape[0], sub_batch):
