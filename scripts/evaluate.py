@@ -92,6 +92,12 @@ def main() -> None:
     p.add_argument("--eval-root", default="evaluations")
     p.add_argument("--data-dir", default=None)
     p.add_argument("--device", default="auto")
+    p.add_argument(
+        "--chunk-size",
+        type=int,
+        default=None,
+        help="Optional override for rollout/metric eval_chunk_size (never alters Metric 7 latency batch_size).",
+    )
     p.add_argument("--skip-pareto", action="store_true")
     p.add_argument("--force", action="store_true")
     p.add_argument("--quiet", action="store_true")
@@ -125,6 +131,7 @@ def main() -> None:
                 data_dir=Path(args.data_dir) if args.data_dir else None,
                 eval_root=eval_root,
                 device=args.device,
+                chunk_size_override=args.chunk_size,
                 skip_pareto=args.skip_pareto,
                 verbose=not args.quiet,
             )

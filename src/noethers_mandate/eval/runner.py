@@ -184,6 +184,7 @@ def evaluate_run(
     data_dir: Path | None = None,
     eval_root: Path = Path("evaluations"),
     device: torch.device | str = "auto",
+    chunk_size_override: int | None = None,
     skip_pareto: bool = False,
     verbose: bool = True,
 ) -> dict[str, Any]:
@@ -252,7 +253,13 @@ def evaluate_run(
     # ------------------------------------------------------------------
     p3_model, _ = _build_and_load_checkpoint(ckpt_mgr, "phase3_best.pt", meta, sys_obj.dim, dev)
     roll_cfg = eval_cfg["rollout"]
-    chunk_size = int(roll_cfg["eval_chunk_size"])
+    chunk_size = (
+        int(chunk_size_override)
+        if chunk_size_override is not None
+        else int(roll_cfg["eval_chunk_size"])
+    )
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}.")
     overflow_bound = float(roll_cfg["overflow_bound"])
 
     p3_roll = evaluate_rollout(
