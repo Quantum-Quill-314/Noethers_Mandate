@@ -144,6 +144,7 @@ def _build_and_load_checkpoint(
     meta: dict[str, Any],
     in_dim: int,
     device: torch.device,
+    periodic_periods: tuple[float | None, ...] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Instantiate model from ``meta.json`` and load ``ckpt_filename`` at its exact resolution."""
     arch = str(meta["arch"])
@@ -156,9 +157,15 @@ def _build_and_load_checkpoint(
         kw = dict(base_kwargs)
         if arch in _KAN_RES_KEY:
             kw[_KAN_RES_KEY[arch]] = int(target_res)
-        return build_model(arch=arch, mode=mode, in_dim=in_dim, config=kw, mean=mean, scale=scale)
+        return build_model(
+            arch=arch, mode=mode, in_dim=in_dim, config=kw,
+            mean=mean, scale=scale, periodic_periods=periodic_periods,
+        )
 
-    model = build_model(arch=arch, mode=mode, in_dim=in_dim, config=base_kwargs, mean=mean, scale=scale)
+    model = build_model(
+        arch=arch, mode=mode, in_dim=in_dim, config=base_kwargs,
+        mean=mean, scale=scale, periodic_periods=periodic_periods,
+    )
     payload = ckpt_mgr.load_best_checkpoint(
         ckpt_filename, model, map_location=device, rebuild_model_fn=_rebuild
     )
@@ -251,7 +258,7 @@ def evaluate_run(
     # ------------------------------------------------------------------
     # PART A: Phase 3 Full Benchmark (phase3_best.pt — Metrics 3–9)
     # ------------------------------------------------------------------
-    p3_model, _ = _build_and_load_checkpoint(ckpt_mgr, "phase3_best.pt", meta, sys_obj.dim, dev)
+    p3_model, _ = _build_and_load_checkpoint(ckpt_mgr, "phase3_best.pt", meta, sys_obj.dim, dev, periodic_periods=sys_obj.periodic_periods,)
     roll_cfg = eval_cfg["rollout"]
     chunk_size = (
         int(chunk_size_override)
@@ -426,7 +433,7 @@ def evaluate_run(
 
             if verbose:
                 print(f"  [P4 Pareto] Auditing {ckpt_name}...", flush=True)
-            r_model, _ = _build_and_load_checkpoint(ckpt_mgr, ckpt_name, meta, sys_obj.dim, dev)
+            r_model, _ = _build_and_load_checkpoint(ckpt_mgr, ckpt_name, meta, sys_obj.dim, dev, periodic_periods=sys_obj.periodic_periods,)
             r_roll = evaluate_rollout(
                 z0=z0, dt=dt, eval_steps=eval_steps, f=r_model, integrator=integrator,
                 s_state=s_state, norm_mean=norm_mean, norm_scale=norm_scale,
