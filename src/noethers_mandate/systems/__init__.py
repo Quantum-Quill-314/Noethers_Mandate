@@ -6,10 +6,12 @@ from collections.abc import Mapping
 from typing import Any
 
 from noethers_mandate.systems.base import HamiltonianSystem
+from noethers_mandate.systems.double_pendulum import DoublePendulum
 from noethers_mandate.systems.henon_heiles import HenonHeiles
 from noethers_mandate.systems.lennard_jones import LennardJones
 
 SYSTEM_REGISTRY: dict[str, type[HamiltonianSystem]] = {
+    "double_pendulum": DoublePendulum,
     "henon_heiles": HenonHeiles,
     "lennard_jones": LennardJones,
 }
@@ -27,6 +29,7 @@ def build_system(cfg: Mapping[str, Any]) -> HamiltonianSystem:
 
 __all__ = [
     "HamiltonianSystem",
+    "DoublePendulum",
     "HenonHeiles",
     "LennardJones",
     "SYSTEM_REGISTRY",

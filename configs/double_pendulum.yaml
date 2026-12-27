@@ -1,0 +1,40 @@
+# ==============================================================================
+# The Noether Mandate — Universe #1: 4D Non-Separable Double Pendulum
+# Status: FROZEN (Gate 5 locked — ready for Gate 6 data synthesis)
+# ==============================================================================
+
+system: "double_pendulum"
+status: "frozen"
+
+physics:
+  m1: 3.0                                # Inner (upper) bob mass
+  m2: 1.0                                # Outer (lower) bob mass (3:1 asymmetric ratio)
+  l1: 1.0                                # Inner rod length
+  l2: 1.0                                # Outer rod length
+  g: 10.0                                # Gravitational acceleration
+  v_max: 100.0                           # Max potential at (pi, pi) with V(0, 0) = 0
+  coord_names: ["theta1", "theta2", "p1", "p2"]
+
+integrator:
+  dt: 0.00075                            # Candidate physical step (to be verified in Gate 4)
+  tol: 1.0e-12                           # Scaled l_inf equation-residual acceptance threshold
+  max_fp_iters: 30                       # Fixed-point iteration cap before damped Newton fallback
+  max_newton_iters: 20                   # Damped Newton iteration cap for stiff steps
+
+sampling:
+  data_seed: 69                          # Master seed for LHS, FTLE perturbations, and splits
+  energy_min: 5.0                        # Lower energy floor (excludes trivial small-angle limit)
+  energy_max: 110.0                      # Upper energy cap (full double-flipping chaos > V_max=100)
+  candidate_pool_size: 4000              # Admissible LHS pool before Low/Mid/High FTLE stratification
+  ftle_horizon: 10.0                     # Candidate twin-trajectory FTLE window (~10 periods)
+  ftle_eps: 1.0e-8                       # Initial Euclidean perturbation norm ||delta_z_0||
+  splits:
+    calib: 120                           # Pre-game calibration only (40 per FTLE stratum)
+    train: 900                           # Production training (300 per FTLE stratum)
+    val: 180                             # Production validation & checkpointing (60 per FTLE stratum)
+    test: 180                            # Strictly quarantined final evaluation (60 per FTLE stratum)
+
+horizon:
+  characteristic_lyapunov_time: 0.9330   # Locked in Gate 5 (4,000-orbit pool, median chaotic FTLE = 1.07182)
+  T_eval: 9.330                          # Locked at 10 * T_lambda (matches Hénon-Heiles horizon)
+  eval_steps: 12439

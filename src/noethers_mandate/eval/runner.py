@@ -36,6 +36,7 @@ from noethers_mandate.integrators.implicit_midpoint import (
     ImplicitMidpointConfig,
     ImplicitMidpointIntegrator,
 )
+from noethers_mandate.systems import HamiltonianSystem, build_system
 from noethers_mandate.models import build_model
 from noethers_mandate.systems.base import HamiltonianSystem
 from noethers_mandate.systems.henon_heiles import HenonHeiles
@@ -76,13 +77,7 @@ PARETO_COLUMNS: tuple[str, ...] = (
 
 def load_system(cfg: dict[str, Any]) -> HamiltonianSystem:
     """Instantiate the analytical physical universe from ``cfg['system']``."""
-    name = str(cfg["system"]).strip().lower()
-    if name == "henon_heiles":
-        return HenonHeiles.from_config(cfg)
-    if name == "lennard_jones":
-        return LennardJones.from_config(cfg)
-    raise ValueError(f"System '{name}' is not registered in eval/runner.py yet.")
-
+    return build_system(cfg)
 
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
