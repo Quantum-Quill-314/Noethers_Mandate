@@ -38,3 +38,27 @@ horizon:
   characteristic_lyapunov_time: 0.9330   # Locked in Gate 5 (4,000-orbit pool, median chaotic FTLE = 1.07182)
   T_eval: 9.330                          # Locked at 10 * T_lambda (matches Hénon-Heiles horizon)
   eval_steps: 12439
+
+calibration:
+  param_ceiling: 17537
+  mlp:
+    num_hidden_layers: 2
+    hidden_dim: 128
+  kan:
+    bspline_kan:
+      hidden_dims: [23, 23, 23]
+      grid_size: 10
+      resolution_schedule: [5, 8, 10]
+    cheb_kan:
+      hidden_dims: [40, 40]
+      degree: 8
+      resolution_schedule: [4, 6, 8]
+    fourier_kan:
+      hidden_dims: [29, 29]
+      harmonics: 8
+      resolution_schedule: [4, 6, 8]
+    wav_kan:
+      hidden_dims: [17, 17, 17]
+      num_wavelets: 8
+      resolution_schedule: [4, 6, 8]
+
