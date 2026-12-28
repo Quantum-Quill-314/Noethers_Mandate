@@ -356,3 +356,17 @@ def test_benchmark_knob_b_two_epochs(
         flush=True,
     )
     assert len(ep_times) == 2 and all(t > 0.0 for t in ep_times)
+
+def test_resolve_loss_topology_routes_double_pendulum_to_chordal_mask() -> None:
+    """DoublePendulum must use C^inf periodic_mask; LJ and HH must keep state_diff_fn."""
+    from noethers_mandate.systems import DoublePendulum, HenonHeiles, LennardJones
+
+    dp_mask, dp_fn = train_mod.resolve_loss_topology(DoublePendulum())
+    assert dp_fn is None
+    assert dp_mask is not None and dp_mask.tolist() == [True, True, False, False]
+
+    lj_mask, lj_fn = train_mod.resolve_loss_topology(LennardJones())
+    assert lj_mask is None and lj_fn is not None
+
+    hh_mask, hh_fn = train_mod.resolve_loss_topology(HenonHeiles())
+    assert hh_mask is None and hh_fn is not None

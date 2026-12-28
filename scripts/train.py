@@ -72,6 +72,18 @@ def load_system(cfg: dict[str, Any]) -> HamiltonianSystem:
     """Instantiate the analytical physical universe specified by ``cfg['system']``."""
     return build_system(cfg)
 
+def resolve_loss_topology(
+    sys_obj: HamiltonianSystem,
+) -> tuple[torch.Tensor | None, Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None]:
+    """Route circular 2*pi systems to C^inf chordal periodic_mask; others to state_diff."""
+    periods = sys_obj.periodic_periods
+    if periods is not None:
+        non_none = [p for p in periods if p is not None]
+        if non_none and all(math.isclose(p, 2.0 * math.pi, rel_tol=1e-9, abs_tol=1e-12) for p in non_none):
+            periodic_mask = torch.tensor([p is not None for p in periods], dtype=torch.bool)
+            return periodic_mask, None
+    return None, sys_obj.state_diff
+
 
 def load_split_trajectories(h5_path: Path) -> torch.Tensor:
     """Load completed ``float64`` trajectories of shape ``(N_traj, T, D)`` from HDF5."""
@@ -451,6 +463,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             periodic_periods=sys_obj.periodic_periods,
         ).to(device=device, dtype=torch.float64)
 
+    periodic_mask, state_diff_fn = resolve_loss_topology(sys_obj)
+
     trainer = FourPhaseTrainer(
         model=model,
         integrator=integrator,
@@ -459,7 +473,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         s_deriv=s_deriv,
         s_state=s_state,
         energy_fn=sys_obj.hamiltonian,
-        state_diff_fn=sys_obj.state_diff,
+        periodic_mask=periodic_mask,
+        state_diff_fn=state_diff_fn,
         device=device,
         verbose=not args.quiet,
         rebuild_model_fn=_rebuild_model,
